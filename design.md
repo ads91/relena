@@ -14,7 +14,7 @@
 
 ## 1. Executive Summary & Vision
 
-**`relena-gridcraft`** is a spreadsheet-first, open desktop and browser workbench for finance teams that currently depend on complex Excel files. It combines GridCraft's spreadsheet engine with familiar Excel operations, a visual drag-and-drop formula and transformation experience, and optional live or historical market data.
+**`relena-gridcraft`** is a spreadsheet-first, open desktop and browser workbench for finance teams that currently depend on complex Excel files. It combines GridCraft's spreadsheet engine with familiar Excel operations, direct `.xlsx` compatibility, and optional live or historical market data. A heavy Excel workbook should open and continue working with its existing formulas, including Bloomberg and Refinitiv functions, rather than requiring users to rebuild it from scratch.
 
 The primary goal is to let analysts build, refresh, review, and share serious finance workbooks without requiring formula expertise in a proprietary application or a rewrite in a general-purpose programming language.
 
@@ -23,7 +23,7 @@ Inspired by *Relena Peacecraft* from *Mobile Suit Gundam Wing*, the product phil
 ### Core User Principles
 
 1. **Spreadsheet First:** Users can type formulas and edit cells exactly where they expect in a familiar grid.
-2. **Drag-and-Drop Discovery:** Common finance functions appear in a searchable palette, and users can add, configure, and chain them without writing formula syntax from scratch.
+2. **Drop-In Compatibility:** Existing vendor formulas continue to work where their provider data is available; users do not need to translate Bloomberg or Refinitiv formulas into a proprietary GridCraft API.
 3. **Excel Familiarity:** Support familiar formulas, cell references, ranges, tables, sorting, filtering, conditional formatting, and workbook interactions.
 4. **Excel Interoperability:** Preserve the worksheet model and import/export `.xlsx` workbooks where practical, including formulas and formatting that the engine can represent.
 5. **Data Access Without Lock-In:** Normalize market and reference data across vendors so users can compare, fail over, and migrate providers.
@@ -43,8 +43,8 @@ Inspired by *Relena Peacecraft* from *Mobile Suit Gundam Wing*, the product phil
 ### 2.2 Representative Workflows
 
 - Import a `.xlsx` workbook, review unsupported formulas, and recalculate the supported parts.
-- Drag a `SUMIFS` action onto a range, choose dimensions and criteria, and create a reporting table.
-- Join transaction and market-data tables using `XLOOKUP`, `INDEX/MATCH`, or a visual table-join action.
+- Open a workbook containing `SUMIFS`, `XLOOKUP`, Bloomberg `BDP`/`BDH`, and Refinitiv `RDP`/`RDH` formulas, then calculate and refresh it in place.
+- Join transaction and market-data tables using `XLOOKUP`, `INDEX/MATCH`, or workbook table operations.
 - Build a reusable KPI sheet with named ranges, tables, formula blocks, and conditional formatting.
 - Pull live or historical data from Bloomberg or LSEG, refresh the workbook, and inspect stale or failed requests.
 - Export a report to `.xlsx` or share it as a reviewable artifact.
@@ -66,17 +66,18 @@ Provide a prioritized, documented formula library. The first implementation tier
 - **Dates:** `DATE`, `TODAY`, `NOW`, `YEAR`, `MONTH`, `DAY`, `EOMONTH`, `EDATE`, `DATEDIF`, `YEARFRAC`, `WEEKDAY`, `WORKDAY`
 - **Ranges and arrays:** `UNIQUE`, `FILTER`, `SORT`, `SORTBY`, `SEQUENCE`, `TRANSPOSE`, `ROWS`, `COLUMNS`
 - **Table and workbook operations:** structured references, named ranges, sheet references, cross-sheet references, and direct cell ranges
+- **Vendor market-data functions:** Preserve native Bloomberg syntax such as `=BDP(...)`, `=BDH(...)`, and `=BDS(...)`, and Refinitiv syntax such as `=RDP(...)` and `=RDH(...)`.
 
 The implementation should publish formula support in a matrix and distinguish exact compatibility from approximate behavior.
 
-#### FR-2: Drag-and-Drop Formula Builder
+#### FR-2: Excel Formula Editing and Discovery
 
-- Provide a searchable formula palette organized by category, frequency, and custom usage.
-- Allow users to drag a function into a cell or formula bar.
-- Display parameter names and plain-language descriptions rather than exposing only raw syntax.
+- Preserve formulas when opening and saving supported `.xlsx` workbooks.
+- Keep formula text editable directly in the formula bar and in cells.
+- Provide a searchable formula reference organized by category and compatibility status.
+- Display parameter names, plain-language descriptions, examples, and supported Excel behavior.
 - Reuse selected ranges, table columns, and named ranges as function inputs.
-- Support previewing the result, dependency inspection, and inserting a formula with one action.
-- Preserve a cell formula after visual editing and keep formula text editable directly.
+- Support formula preview and dependency inspection without changing the workbook's stored formula.
 
 #### FR-3: Data Transformation Actions
 
@@ -159,8 +160,8 @@ Provide visual actions that produce formulas or intermediate table steps:
 │                                                                     │
 │  ┌────────────────────┐       ┌──────────────────────────────────┐  │
 │  │ Workbook Grid      │       │ Formula & Data Tooling           │  │
-│  │ • typed formulas   │──────▶│ • formula palette                │  │
-│  │ • ranges/tables    │       │ • visual transformations         │  │
+│  │ • typed formulas   │──────▶│ • formula reference              │  │
+│  │ • ranges/tables    │       │ • workbook transformations       │  │
 │  │ • formatting      │◀──────│ • dependency inspector           │  │
 │  │ • validation      │       │ • import/export                    │  │
 │  └────────────────────┘       └──────────────────┬───────────────┘  │
@@ -197,7 +198,7 @@ Provide visual actions that produce formulas or intermediate table steps:
    - Bridges Bloomberg, LSEG, and internal WebSocket APIs to the browser/native host without proprietary SDK coupling.
 3. **`relena-gridcraft` (GridCraft Distribution):**
    - Wires formula registration and workbook tooling into the host engine.
-   - Owns `.xlsx` interoperability, visual function tooling, and product-specific UI.
+   - Owns `.xlsx` interoperability, formula tooling, and product-specific UI.
 
 ---
 
@@ -207,17 +208,17 @@ Provide visual actions that produce formulas or intermediate table steps:
 
 Formula extensions should follow GridCraft's existing `FnSpec` and argument conventions rather than introducing a separate runtime. The first coding step is to inspect `crates/functions/src/lib.rs` and the built-in `ADD2` function, then implement the smallest registration-compatible formula set.
 
-### 5.2 Formula Palette
+### 5.2 Formula Reference
 
-- Palette entries include category, description, parameter schemas, examples, and support status.
-- Dragging a palette entry inserts a function template with placeholders.
-- Range selection updates parameter values while the formula builder is open.
+- Reference entries include category, description, parameter schemas, examples, and support status.
+- Selecting a reference entry may insert an editable function template with placeholders.
+- Range selection can populate placeholders while a formula is being authored.
 - Recently used and workbook-local functions are promoted in search results.
 - Unsupported or partially supported functions are clearly labeled.
 
 ### 5.3 Function Metadata
 
-Each function should expose enough metadata for both formula editing and the visual builder:
+Each function should expose enough metadata for formula editing and the formula reference:
 
 ```text
 name
@@ -275,12 +276,12 @@ relena-gridcraft/
 1. Inspect GridCraft's formula registration and workbook APIs.
 2. Register a small baseline set: arithmetic, `IF`, `SUM`, `AVERAGE`, `VLOOKUP`, `XLOOKUP`, `SUMIFS`, and `COUNTIFS`.
 3. Verify range, table, and cross-sheet references.
-4. Add formula metadata needed by the palette.
+4. Add formula metadata needed by the reference and formula editor.
 
-### Phase 2: Visual Formula and Transformation Tools
+### Phase 2: Formula and Workbook Transformation Tools
 
-1. Build the searchable formula palette.
-2. Add drag-and-drop insertion and parameter editing.
+1. Build the searchable formula reference.
+2. Add formula-template insertion and parameter editing.
 3. Add range selection and formula preview.
 4. Add basic filter, sort, deduplicate, join, and aggregation actions.
 
@@ -311,7 +312,7 @@ relena-gridcraft/
 
 - Users can import a representative Excel workbook and identify exactly what is and is not supported.
 - Common lookup and aggregation formulas recalculate with correct Excel-compatible behavior.
-- The visual formula builder generates formulas that can be reviewed and edited directly.
+- Existing Excel formulas open and remain editable in place.
 - External data refresh updates all dependent cells without blocking the interface.
 - New provider adapters require no changes to the core formula engine.
 - Native and WASM builds use the same formula and workbook APIs.
