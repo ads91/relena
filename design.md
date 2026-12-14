@@ -2,129 +2,316 @@
 
 | Metadata | Details |
 | :--- | :--- |
-| **Project Name** | **`relena-gridcraft`** *(Multi-Vendor Market Data & Quant Extension for GridCraft)* |
-| **Companion Crates** | `relena-feed` (Multi-Vendor Telemetry Layer), `relena-quant` (Pricing & Curve Engine) |
+| **Project Name** | **`relena-gridcraft`** *(Excel-Compatible Finance Workbench for GridCraft)* |
+| **Companion Crate** | `relena-feed` (Multi-Vendor Market Data Layer) |
 | **Status** | Draft / Architecture Baseline |
 | **Target Host Engine** | `storytold/gridcraft` (Rust `edition = "2024"`, `rustc >= 1.95`) |
-| **Supported Vendors** | Bloomberg (`bbg`), LSEG / Refinitiv (`lseg`), Generic REST/WS (`custom`), Synthetic (`mock`) |
+| **Supported Data Sources** | Bloomberg (`bbg`), LSEG / Refinitiv (`lseg`), Generic REST/WS (`custom`), CSV/Excel import, Synthetic (`mock`) |
 | **Primary Targets** | Native Desktop (`macOS`, `Windows`, `Linux`) & Browser WebAssembly (`wasm32-unknown-unknown`) |
-| **CI/CD Environment** | GitHub Actions (`ubuntu-latest` official runners, zero proprietary vendor SDKs in CI) |
+| **CI/CD Environment** | GitHub Actions (`ubuntu-latest` official runners, no proprietary vendor SDKs in CI) |
 
 ---
 
 ## 1. Executive Summary & Vision
 
-**`relena-gridcraft`** is a custom distribution of **GridCraft** paired with **`relena-feed`**—a vendor-agnostic, pure-Rust market data extension crate. Inspired by *Relena Peacecraft* from *Mobile Suit Gundam Wing*, its core design philosophy is **peaceful interoperability across rival terminal ecosystems**, unifying Bloomberg, LSEG/Refinitiv, and internal bank feeds inside a single deterministic spreadsheet engine.
+**`relena-gridcraft`** is a spreadsheet-first, open desktop and browser workbench for finance teams that currently depend on complex Excel files. It combines GridCraft's spreadsheet engine with familiar Excel operations, a visual drag-and-drop formula and transformation experience, and optional live or historical market data.
 
-### Core Architectural Principles
+The primary goal is to let analysts build, refresh, review, and share serious finance workbooks without requiring formula expertise in a proprietary application or a rewrite in a general-purpose programming language.
 
-1. **Vendor-Neutral Core (`ProviderId` Routing):** Every market data request normalizes into `(ProviderId, Symbol, Field, Overrides)`. Onboarding a new terminal vendor requires writing only a lightweight external sidecar adapter—zero changes to GridCraft's core formula engine.
-2. **Dual Formula Ergonomics:**
-   * **Vendor-Familiar Aliases:** Traders keep their muscle memory (`=BDP()`, `=BDH()`, `=BDS()` for Bloomberg; `=RDP()`, `=RDH()` for LSEG/Refinitiv).
-   * **Unified Canonical Formula:** Quants and cross-asset sheets use `=MKT(provider, symbol, field)` (e.g., `=MKT("bbg", "USSW10 Curncy", "PX_LAST")` alongside `=MKT("lseg", "US10YT=RR", "YIELD")`) to cross-check or fail over across vendors in adjacent cells.
-3. **Zero C++ SDK Coupling in CI/WASM:** All proprietary vendor libraries (`blpapi`, LSEG Workspace SDKs) live outside the Rust binary in thin sidecars or WebSocket relays, ensuring `relena-gridcraft` compiles cleanly on free GitHub Actions `ubuntu-latest` runners and in browser WASM.
+Inspired by *Relena Peacecraft* from *Mobile Suit Gundam Wing*, the product philosophy is peaceful interoperability: data, formulas, and workbooks should move between tools and data providers rather than trapping users in one ecosystem.
 
----
+### Core User Principles
 
-## 2. Core Requirements
-
-### 2.1 Functional Requirements
-
-* **FR-1 (Unified & Vendor-Specific Formulas):**
-  * Canonical live & historical formulas: `=MKT(provider, symbol, field, [overrides])` and `=MKTH(provider, symbol, field, start, end, [overrides])`.
-  * Drop-in vendor sugar aliases that delegate directly to `MKT`/`MKTH`:
-    * **Bloomberg:** `=BDP(symbol, field, [overrides])`, `=BDH(...)`, `=BDS(...)` -> routes to `provider = "bbg"`.
-    * **LSEG / Refinitiv:** `=RDP(symbol, field, [overrides])`, `=RDH(...)` -> routes to `provider = "lseg"`.
-* **FR-2 (Non-Blocking Cache Lookups):** Formula evaluation never blocks on network or IPC I/O. Uncached keys register an asynchronous subscription and immediately return `#N/A Requesting...`.
-* **FR-3 (Per-Provider Subscription Deduplication):** Duplicate `(provider, symbol, field)` requests across any number of tabs collapse into a single upstream subscription per provider.
-* **FR-4 (Reactive DAG Invalidation):** Incoming ticks update the shared cache and mark dependent spreadsheet cells dirty so downstream yield curves and pricing models recalculate automatically.
-* **FR-5 (Per-Provider Transport Routing):** Support independent routing per provider at runtime (e.g., `bbg` routed to a local Terminal sidecar on `localhost:8194`, `lseg` routed to an internal WebSocket gateway, and `mock` active for unconfigured vendors).
-* **FR-6 (Telemetry & Audit Formulas):** Expose `=RELENA_STATUS([provider])` (connection state, active subscription count, tick rate, latency) and `=RELENA_VERSION()` (Git commit hash of the compiled engine).
-
-### 2.2 Non-Functional Requirements
-
-* **NFR-1 (Layer 1 & WASM Purity):** Default compilation has zero C/C++ FFI or blocking OS socket dependencies, passing `cargo xtask layers` and compiling cleanly to `wasm32-unknown-unknown`.
-* **NFR-2 (Free GitHub Actions CI/CD):** Full unit and end-to-end streaming integration tests run on standard `ubuntu-latest` runners using the built-in `mock` provider and containerized protocol emulators.
-* **NFR-3 (Minimal Upstream Diff):** Integrates into the forked `relena-gridcraft` repo via <= 3 touched files to keep upstream rebasing against `storytold/gridcraft` trivial.
+1. **Spreadsheet First:** Users can type formulas and edit cells exactly where they expect in a familiar grid.
+2. **Drag-and-Drop Discovery:** Common finance functions appear in a searchable palette, and users can add, configure, and chain them without writing formula syntax from scratch.
+3. **Excel Familiarity:** Support familiar formulas, cell references, ranges, tables, sorting, filtering, conditional formatting, and workbook interactions.
+4. **Excel Interoperability:** Preserve the worksheet model and import/export `.xlsx` workbooks where practical, including formulas and formatting that the engine can represent.
+5. **Data Access Without Lock-In:** Normalize market and reference data across vendors so users can compare, fail over, and migrate providers.
+6. **Visible Calculation Behavior:** Formula dependencies, refresh state, data requests, errors, and external provenance remain inspectable.
 
 ---
 
-## 3. System Architecture
+## 2. Target Users and Workflows
 
-### 3.1 Multi-Vendor Telemetry Flow
+### 2.1 Primary Users
+
+- Investment banking and corporate finance analysts maintaining models and reports.
+- Portfolio operations and performance teams aggregating positions and returns.
+- Treasury, accounting, FP&A, and risk reporting teams maintaining recurring spreadsheets.
+- Excel power users who need multi-file transforms, live data, and repeatable refreshes.
+
+### 2.2 Representative Workflows
+
+- Import a `.xlsx` workbook, review unsupported formulas, and recalculate the supported parts.
+- Drag a `SUMIFS` action onto a range, choose dimensions and criteria, and create a reporting table.
+- Join transaction and market-data tables using `XLOOKUP`, `INDEX/MATCH`, or a visual table-join action.
+- Build a reusable KPI sheet with named ranges, tables, formula blocks, and conditional formatting.
+- Pull live or historical data from Bloomberg or LSEG, refresh the workbook, and inspect stale or failed requests.
+- Export a report to `.xlsx` or share it as a reviewable artifact.
+
+---
+
+## 3. Core Requirements
+
+### 3.1 Functional Requirements
+
+#### FR-1: Excel-Compatible Formula Coverage
+
+Provide a prioritized, documented formula library. The first implementation tier should cover the operations used in finance workbooks:
+
+- **Aggregation:** `SUM`, `SUMIF`, `SUMIFS`, `COUNT`, `COUNTA`, `COUNTIF`, `COUNTIFS`, `AVERAGE`, `AVERAGEIF`, `AVERAGEIFS`, `MIN`, `MAX`, `MINIFS`, `MAXIFS`
+- **Logic:** `IF`, `IFS`, `AND`, `OR`, `NOT`, `IFERROR`, `IFNA`, `TRUE`, `FALSE`
+- **Lookup and reference:** `XLOOKUP`, `VLOOKUP`, `HLOOKUP`, `INDEX`, `MATCH`, `XMATCH`, `CHOOSE`, `OFFSET`, `INDIRECT`
+- **Text:** `TEXT`, `TEXTJOIN`, `CONCAT`, `CONCATENATE`, `LEFT`, `RIGHT`, `MID`, `LEN`, `TRIM`, `UPPER`, `LOWER`, `SUBSTITUTE`, `REPLACE`
+- **Dates:** `DATE`, `TODAY`, `NOW`, `YEAR`, `MONTH`, `DAY`, `EOMONTH`, `EDATE`, `DATEDIF`, `YEARFRAC`, `WEEKDAY`, `WORKDAY`
+- **Ranges and arrays:** `UNIQUE`, `FILTER`, `SORT`, `SORTBY`, `SEQUENCE`, `TRANSPOSE`, `ROWS`, `COLUMNS`
+- **Table and workbook operations:** structured references, named ranges, sheet references, cross-sheet references, and direct cell ranges
+
+The implementation should publish formula support in a matrix and distinguish exact compatibility from approximate behavior.
+
+#### FR-2: Drag-and-Drop Formula Builder
+
+- Provide a searchable formula palette organized by category, frequency, and custom usage.
+- Allow users to drag a function into a cell or formula bar.
+- Display parameter names and plain-language descriptions rather than exposing only raw syntax.
+- Reuse selected ranges, table columns, and named ranges as function inputs.
+- Support previewing the result, dependency inspection, and inserting a formula with one action.
+- Preserve a cell formula after visual editing and keep formula text editable directly.
+
+#### FR-3: Data Transformation Actions
+
+Provide visual actions that produce formulas or intermediate table steps:
+
+- Import, append, join, filter, sort, group, aggregate, pivot, unpivot, deduplicate, and split.
+- Create joins by exact match or configurable lookup key.
+- Preview transformations on a bounded sample before applying them to the workbook.
+- Surface row counts and errors at each step.
+- Keep transformation steps inspectable and editable rather than hiding generated logic.
+
+#### FR-4: Tables, Pivoting, and Reporting
+
+- Support Excel-style tables with headers, totals, filters, and structured references.
+- Support sorting and filtering in the grid.
+- Provide pivot-style row, column, value, and filter fields.
+- Support common value summaries: sum, count, average, minimum, maximum, and distinct count.
+- Preserve table and pivot state across refreshes where possible.
+
+#### FR-5: Workbook Interoperability
+
+- Import `.xlsx` sheets, workbooks, formulas, styles, and supported cell types.
+- Export `.xlsx` workbooks with formulas and formatting preserved where GridCraft and Excel representations match.
+- Import and export CSV data with configurable delimiters and encodings.
+- Report unsupported formulas and features with a visible, auditable import summary.
+- Avoid silently replacing unsupported content.
+
+#### FR-6: Reactive Formula Calculation
+
+- Build a dependency graph for cells, ranges, tables, and external data.
+- Recalculate invalidated downstream cells automatically.
+- Recalculate in dependency order and prevent duplicate calculation work.
+- Represent circular references as explicit errors.
+- Display calculation status and the number of dirty or in-progress cells.
+
+#### FR-7: Market and Reference Data
+
+- Support canonical live and historical formulas: `=MKT(provider, symbol, field, [overrides])` and `=MKTH(provider, symbol, field, start, end, [overrides])`.
+- Provide familiar vendor aliases:
+  - Bloomberg: `=BDP(symbol, field, [overrides])`, `=BDH(...)`, `=BDS(...)`
+  - LSEG / Refinitiv: `=RDP(symbol, field, [overrides])`, `=RDH(...)`
+- Formula evaluation must never block on network or IPC I/O.
+- Uncached requests should register a subscription and return `#N/A Requesting...` until data arrives.
+- Deduplicate identical provider, symbol, field, and override requests.
+- Support independent provider routing and a built-in mock provider for demos and CI.
+- Expose connection and refresh status in formulas and in a visible workbook data panel.
+
+#### FR-8: Data Provenance and Auditability
+
+- Show provider, symbol, field, retrieval time, source status, and refresh method for external data.
+- Allow users to compare values and histories from multiple providers.
+- Track when a workbook was calculated and which source values participated in the result.
+- Preserve formula text and source configuration in exported or shared workbooks.
+
+#### FR-9: Collaboration and Sharing
+
+- Support local native files and browser-hosted workbook sessions.
+- Preserve formatting and formula intent for review and handoff.
+- Provide a read-only review mode for reports.
+- Export report-ready PDF or image representations in later phases.
+
+### 3.2 Non-Functional Requirements
+
+- **NFR-1 (WASM Purity):** Default compilation must use no proprietary vendor SDK or blocking OS socket dependencies and must compile to `wasm32-unknown-unknown`.
+- **NFR-2 (Deterministic Core):** Calculation and formula parsing must be reproducible from the same inputs.
+- **NFR-3 (Performance):** Formula results and data transform previews must remain responsive for typical finance sheets; large range operations must avoid blocking the UI thread.
+- **NFR-4 (CI/CD):** Unit and end-to-end tests must run on standard GitHub-hosted runners using mock providers and local fixtures.
+- **NFR-5 (Access and Security):** Keep source-side credentials outside formulas and in platform-native secure storage or explicit sidecar configuration.
+- **NFR-6 (Upstream Maintainability):** Keep GridCraft integration isolated behind explicit extension points to minimize upstream rebasing changes.
+
+---
+
+## 4. System Architecture
+
+### 4.1 Excel-to-GridCraft Flow
 
 ```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│                  relena-gridcraft Process (Native or WASM)              │
-│                                                                         │
-│  ┌──────────────────────────┐       ┌────────────────────────────────┐  │
-│  │  Worksheet Cells (Layer 2)│       │    relena-feed (Layer 1)       │  │
-│  │  =BDP("EURUSD Curncy",   │──────▶│   • Vendor Aliases (BDP, RDP)  │  │
-│  │       "PX_LAST")         │       │   • Canonical =MKT() / =MKTH() │  │
-│  │  =RDP("EUR=", "BID")     │◀──────│   • TelemetryCache (RwLock)    │  │
-│  │  =BUILD_CURVE(B2:B20)    │       │   • SubscriptionRegistry       │  │
-│  └──────────────────────────┘       └───────────────▲────────────────┘  │
-│                                                     │                   │
-└─────────────────────────────────────────────────────┼───────────────────┘
-                                                      │ Control Channel /
-                                                      │ In-Process Bus
-           ┌──────────────────────────────────────────┼───────────────┐
-           ▼                                          ▼               ▼
-┌─────────────────────┐                ┌─────────────────────┐ ┌──────────────┐
-│  Bloomberg Adapter  │                │    LSEG Adapter     │ │ Mock Engine  │
-│  • blpapi Desktop   │                │  • Workspace / RFA  │ │ (Built-in    │
-│  • B-PIPE / SAPI    │                │  • Elektron / RTO   │ │  GBM Ticks)  │
-│  • blpapi-emu (CI)  │                │  • Internal WS GW   │ │              │
-└─────────────────────┘                └─────────────────────┘ └──────────────┘
+┌─────────────────────────────────────────────────────────────────────┐
+│                    relena-gridcraft Application                     │
+│                                                                     │
+│  ┌────────────────────┐       ┌──────────────────────────────────┐  │
+│  │ Workbook Grid      │       │ Formula & Data Tooling           │  │
+│  │ • typed formulas   │──────▶│ • formula palette                │  │
+│  │ • ranges/tables    │       │ • visual transformations         │  │
+│  │ • formatting      │◀──────│ • dependency inspector           │  │
+│  │ • validation      │       │ • import/export                    │  │
+│  └────────────────────┘       └──────────────────┬───────────────┘  │
+│                                                    │                 │
+│                                 ┌──────────────────▼───────────────┐ │
+│                                 │ Calculation and Workbook Core  │ │
+│                                 │ • reactive DAG                 │ │
+│                                 │ • formula engine               │ │
+│                                 │ • range/table operations       │ │
+│                                 │ • external data cache          │ │
+│                                 └──────────────────┬───────────────┘ │
+└────────────────────────────────────────────────────┼─────────────────┘
+                                                     │
+                              ┌──────────────────────┼───────────────────┐
+                              ▼                      ▼                   ▼
+                       Bloomberg Bridge       LSEG / Custom Bridge    Local Files
+                       (out-of-process)        (out-of-process)       CSV / XLSX
 ```
 
-### 3.2 Repository Topology
+### 4.2 Market Data Flow
 
-1. **`relena-feed` (Vendor-Agnostic Market Data Crate):**
-   * Implements `SubscriptionKey { provider, symbol, field, overrides }`, `TelemetryCache`, `SubscriptionRegistry`, canonical `=MKT()`/`=MKTH()` functions, vendor sugar wrappers (`=BDP()`, `=RDP()`), and the built-in `mock` simulator.
-2. **`relena-quant` (Proprietary / Personal Pricing Library):**
-   * Pure-Rust curve construction (`Arc<YieldCurve>` content-addressed handles), analytic pricers, and Rayon Monte Carlo/PDE solvers.
-3. **`relena-adapters` (Optional Sidecar Bridges):**
-   * Lightweight Python/Rust worker scripts (`bbg_bridge.py`, `lseg_bridge.py`) that subscribe to `relena-feed`'s active subscriptions over TCP/WebSocket and stream ticks back into the cache.
-4. **`relena-gridcraft` (Fork of `storytold/gridcraft`):**
-   * Wires `relena-feed` and `relena-quant` into `crates/functions` and hosts the GitHub Actions CI/CD pipeline.
+- Workbook formulas submit normalized `SubscriptionKey` values containing provider, symbol, field, and overrides.
+- A shared cache tracks the latest value and request state.
+- A registry collapses duplicate subscriptions by provider.
+- Each provider is assigned an in-process or external transport.
+- Incoming values update the cache and invalidate dependent cells.
+- Native and browser builds use transport adapters appropriate to their environment.
+
+### 4.3 Repository Topology
+
+1. **`relena-feed` (Vendor-Agnostic Data Crate):**
+   - Defines provider IDs, subscription keys, cache state, transport traits, formulas, and built-in fixtures.
+2. **`relena-adapters` (Optional Sidecars):**
+   - Bridges Bloomberg, LSEG, and internal WebSocket APIs to the browser/native host without proprietary SDK coupling.
+3. **`relena-gridcraft` (GridCraft Distribution):**
+   - Wires formula registration and workbook tooling into the host engine.
+   - Owns `.xlsx` interoperability, visual function tooling, and product-specific UI.
 
 ---
 
-## 4. Crate Layout (`relena-feed`)
+## 5. Formula and UI Integration
+
+### 5.1 Formula Registration
+
+Formula extensions should follow GridCraft's existing `FnSpec` and argument conventions rather than introducing a separate runtime. The first coding step is to inspect `crates/functions/src/lib.rs` and the built-in `ADD2` function, then implement the smallest registration-compatible formula set.
+
+### 5.2 Formula Palette
+
+- Palette entries include category, description, parameter schemas, examples, and support status.
+- Dragging a palette entry inserts a function template with placeholders.
+- Range selection updates parameter values while the formula builder is open.
+- Recently used and workbook-local functions are promoted in search results.
+- Unsupported or partially supported functions are clearly labeled.
+
+### 5.3 Function Metadata
+
+Each function should expose enough metadata for both formula editing and the visual builder:
 
 ```text
-relena-feed/
-├── Cargo.toml
-└── src/
-    ├── lib.rs                  # Public entry: register_relena_functions(), TelemetryStore
-    ├── model.rs                # ProviderId ("bbg", "lseg", "mock"), SubscriptionKey, TickValue
-    ├── cache.rs                # Thread-safe TelemetryCache + per-provider SubscriptionRegistry
-    ├── formulas/
-    │   ├── mod.rs
-    │   ├── canonical.rs        # =MKT(provider, symbol, field), =MKTH(...)
-    │   ├── bbg.rs              # =BDP(), =BDH(), =BDS() -> delegates to canonical("bbg", ...)
-    │   ├── lseg.rs             # =RDP(), =RDH() -> delegates to canonical("lseg", ...)
-    │   └── telemetry.rs        # =RELENA_STATUS(), =RELENA_VERSION()
-    └── transport/
-        ├── mod.rs              # FeedTransport trait
-        ├── mock.rs             # Built-in multi-asset GBM tick generator (default feature)
-        └── bridge.rs           # Control-channel & WebSocket ingestion protocol
+name
+category
+description
+argument schema
+return shape
+example
+compatibility status
+calculation volatility
+external data dependencies
 ```
 
 ---
 
-## 5. GitHub Actions CI/CD Pipeline (`ubuntu-latest`)
+## 6. Crate Layout
 
-1. **Architectural & Lint Check:** `cargo xtask layers` + `cargo clippy --workspace --all-targets -- -D warnings`.
-2. **Multi-Vendor Unit Suite:** `cargo test -p relena-feed` — verifies that `=BDP()`, `=RDP()`, and `=MKT()` normalize cleanly into `SubscriptionKey`, deduplicate per provider, and transition smoothly from `#N/A Requesting...` to live float/matrix values.
-3. **Headless Streaming E2E Test:** Runs `gridcraft-cli` in `mock` mode with a multi-vendor test sheet (`=BDP(...)` + `=RDP(...)` feeding a spread calculation cell `=B2-B3`), verifying reactive recalculation.
-4. **Release Artifact Builds:**
-   * **WASM Web Bundle:** `trunk build --release` (`apps/gridcraft-web`) -> static web artifact.
-   * **Desktop Binaries:** Native Linux (`ubuntu-latest`) and Windows (`windows-latest` on release tags).
+```text
+relena-gridcraft/
+├── apps/
+│   ├── gridcraft-desktop/
+│   └── gridcraft-web/
+├── crates/
+│   ├── relena-feed/
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── model.rs
+│   │       ├── cache.rs
+│   │       ├── formulas/
+│   │       │   ├── mod.rs
+│   │       │   ├── canonical.rs
+│   │       │   ├── bbg.rs
+│   │       │   ├── lseg.rs
+│   │       │   └── telemetry.rs
+│   │       └── transport/
+│   │           ├── mod.rs
+│   │           ├── mock.rs
+│   │           └── bridge.rs
+│   └── workbook-tools/
+│       ├── xlsx/
+│       ├── formulas/
+│       ├── pivot/
+│       └── transform/
+└── relena-adapters/
+    ├── bbg_bridge.py
+    └── lseg_bridge.py
+```
 
 ---
 
-## 6. Next Action: Phase 1 Kickoff
+## 7. Delivery Plan
 
-To begin coding **`relena-feed`** against your local `gridcraft` clone on your Mac Mini, our immediate first step is inspecting `crates/functions/src/lib.rs` (and the built-in `ADD2` function) so our `FnSpec` registration matches GridCraft's exact Rust types.
+### Phase 1: Host and Formula Foundation
+
+1. Inspect GridCraft's formula registration and workbook APIs.
+2. Register a small baseline set: arithmetic, `IF`, `SUM`, `AVERAGE`, `VLOOKUP`, `XLOOKUP`, `SUMIFS`, and `COUNTIFS`.
+3. Verify range, table, and cross-sheet references.
+4. Add formula metadata needed by the palette.
+
+### Phase 2: Visual Formula and Transformation Tools
+
+1. Build the searchable formula palette.
+2. Add drag-and-drop insertion and parameter editing.
+3. Add range selection and formula preview.
+4. Add basic filter, sort, deduplicate, join, and aggregation actions.
+
+### Phase 3: Workbook Interoperability
+
+1. Add `.xlsx` import/export for the implemented formula and formatting subset.
+2. Add unsupported-feature reporting.
+3. Add CSV import/export and append workflows.
+4. Add named ranges and table preservation.
+
+### Phase 4: Data Connectivity
+
+1. Implement `relena-feed`, cache, subscription registry, and mock provider.
+2. Add `MKT`, `MKTH`, Bloomberg aliases, and LSEG aliases.
+3. Implement provider sidecars and refresh controls.
+4. Add provenance and data-status views.
+
+### Phase 5: Reporting and Repeatable Workflows
+
+1. Add pivot-style summaries and conditional formatting.
+2. Add refresh-all and recalculation status controls.
+3. Add workbook snapshots and review/export flows.
+4. Add templates for recurring finance reporting patterns.
+
+---
+
+## 8. Success Measures
+
+- Users can import a representative Excel workbook and identify exactly what is and is not supported.
+- Common lookup and aggregation formulas recalculate with correct Excel-compatible behavior.
+- The visual formula builder generates formulas that can be reviewed and edited directly.
+- External data refresh updates all dependent cells without blocking the interface.
+- New provider adapters require no changes to the core formula engine.
+- Native and WASM builds use the same formula and workbook APIs.
