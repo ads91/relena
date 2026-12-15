@@ -35,6 +35,16 @@ if "            relena::specs(),\n" not in text:
     text = text.replace(needle, replacement, 1)
 lib.write_text(text)
 
+functions_manifest = root / "crates/functions/Cargo.toml"
+text = functions_manifest.read_text()
+dependency = "serde_json = { workspace = true }\n"
+if dependency not in text:
+    anchor = "regex = { workspace = true }\n"
+    if anchor not in text:
+        raise SystemExit("Could not locate GridCraft JSON dependency insertion point")
+    text = text.replace(anchor, anchor + dependency, 1)
+functions_manifest.write_text(text)
+
 relena = root / "crates/functions/src/relena.rs"
 text = relena.read_text()
 text = text.replace(
@@ -65,10 +75,13 @@ anchor = """        self.app.with_agent_input(|app| {
         });
 """
 integration = anchor + """        // Relena feed polling.
-        let mock_provider = std::env::var("RELENA_PROVIDER")
-            .is_ok_and(|provider| provider.eq_ignore_ascii_case("mock"));
-        if mock_provider {
+        let provider = std::env::var("RELENA_PROVIDER").unwrap_or_default();
+        let mock_provider = provider.eq_ignore_ascii_case("mock");
+        let bloomberg_provider = provider.eq_ignore_ascii_case("bloomberg");
+        if mock_provider || bloomberg_provider {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if mock_provider {
             let value = std::env::var("RELENA_MOCK_VALUE")
                 .unwrap_or_else(|_| "100.0".to_string())
                 .parse::<f64>();
@@ -78,6 +91,13 @@ integration = anchor + """        // Relena feed polling.
                     Err(error) => log::error!("Relena mock provider failed: {error}"),
                 },
                 Err(error) => log::error!("Invalid RELENA_MOCK_VALUE: {error}"),
+            }
+        }
+        if bloomberg_provider {
+            let address = std::env::var("RELENA_SIDECAR_ADDR")
+                .unwrap_or_else(|_| "127.0.0.1:19841".to_string());
+            if let Err(error) = gridcraft_functions::relena::dispatch_bdp_requests(&address) {
+                log::error!("Relena Bloomberg transport could not dispatch requests: {error}");
             }
         }
         match gridcraft_functions::relena::take_update_flag() {
@@ -95,14 +115,14 @@ anchor_at = text.find(anchor)
 if anchor_at < 0:
     raise SystemExit("Could not locate GridCraft app logic integration point")
 body_start = anchor_at + len(anchor)
-body_end = text.find("\n    }\n    /// Forwards raw input", body_start)
+body_end = text.find("    }\n    /// Forwards raw input", body_start)
 if body_end < 0:
     raise SystemExit("Could not locate end of GridCraft app logic method")
 body = text[body_start:body_end]
-if "Relena mock update recalculation failed" in body:
+if "// Relena feed polling." in body:
     text = text[:body_start] + integration[len(anchor):] + text[body_end:]
-elif "// Relena feed polling." not in body:
-    text = text[:body_start] + integration[len(anchor):] + body
+else:
+    text = text[:body_start] + integration[len(anchor):] + body + text[body_end:]
 app_main.write_text(text)
 PY
 
