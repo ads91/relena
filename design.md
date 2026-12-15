@@ -304,34 +304,25 @@ The initial `BDP` increment uses an asynchronous request queue, an in-memory res
 
 To run the desktop build with the mock provider, use `RELENA_PROVIDER=mock RELENA_MOCK_VALUE=123.45 cargo run --release -p gridcraft -- /path/to/workbook.xlsx` from the generated `vendor/gridcraft` directory. Every unresolved BDP request receives the configured mock number; without mock mode, unresolved requests remain `#N/A`.
 
-#### Bloomberg desktop and B-PIPE sidecar
+#### Bloomberg native adapter
 
-The local Python sidecar uses Bloomberg's installed [`blpapi` package](https://professional.bloomberg.com/support/api-library/) and the `//blp/refdata` service. It binds only to loopback and lazily opens a Bloomberg Desktop API session (`127.0.0.1:8194`) or a B-PIPE session (`RELENA_BPIPE_HOST` / `RELENA_BPIPE_PORT`). B-PIPE authentication options can be provided through `RELENA_BPIPE_AUTH_OPTIONS`; deployments requiring TLS can use `RELENA_BPIPE_TLS_CLIENT_CREDENTIALS`, `RELENA_BPIPE_TLS_CLIENT_CREDENTIALS_PASSWORD`, and `RELENA_BPIPE_TLS_TRUST_MATERIAL`. Do not commit credentials or put them in workbook formulas. Bloomberg API access, entitlements, SDK installation, network access, and authentication are the operator's responsibility.
+The native C++ helper uses Bloomberg's supported BLPAPI SDK and `//blp/refdata`; GridCraft starts it automatically when a workbook first queues a Bloomberg request. The helper binds to loopback on a dynamically assigned port and exits when GridCraft closes. The application distribution places `relena-bloomberg-sidecar.exe` and the unmodified `blpapi3_64.dll` beside `GridCraft.exe`; the CMake install step also installs the SDK license notices. No Python installation at runtime or separate manual sidecar launch is required.
 
-Platform constraint: Bloomberg's API Library page states its Linux and macOS ARM API libraries are for Server API/B-PIPE and cannot connect to Bloomberg Professional Terminal's Desktop API. Use B-PIPE on macOS ARM; Desktop API mode requires a Bloomberg-supported Terminal/API environment.
-
-Run the sidecar with Bloomberg's supported Python environment:
+Build the helper with a Bloomberg C++ SDK downloaded from the [official API Library page](https://professional.bloomberg.com/support/api-library/). Point `BLPAPI_ROOT` at the extracted SDK directory. The SDK's `License.txt` permits redistribution of copies with its notices included; CMake installs the Bloomberg and bundled third-party notices. On Windows, install the resulting helper, `blpapi3_64.dll`, and `licenses/` into the same release directory as `GridCraft.exe`:
 
 ```sh
-python3 sidecar/bloomberg.py
+./scripts/build-fork.sh
+(cd vendor/gridcraft && cargo build --release -p gridcraft)
+cmake -S sidecar -B vendor/gridcraft/target/bloomberg-sidecar \
+  -DBLPAPI_ROOT="C:/path/to/blpapi_cpp_3.26.11.1"
+cmake --build vendor/gridcraft/target/bloomberg-sidecar --config Release
+cmake --install vendor/gridcraft/target/bloomberg-sidecar \
+  --prefix vendor/gridcraft/target/release
 ```
 
-Set B-PIPE connection settings before starting it when that source is needed. Then launch the custom desktop app with `RELENA_PROVIDER=bloomberg`. Existing `=BDP(symbol, field, ...)` formulas use `RELENA_BLOOMBERG_SOURCE` (defaults to `desktop`). For per-formula source selection without consuming Bloomberg override pairs, use `=RELENA_BDP(source, symbol, field, ...)`, where `source` is `"desktop"` or `"bpipe"` and may be a cell reference, e.g. `=RELENA_BDP($A$1, "IBM US Equity", "PX_LAST")`. Both sessions share the local sidecar transport but have independent request/cache keys. Mock data remains a separate provider mode. See the [official BLPAPI Python documentation](https://bloomberg.github.io/blpapi-docs/python/3.26.11/) for supported package and API details.
+For development, set `RELENA_BLOOMBERG_SIDECAR` to the helper's path if it is not beside the GridCraft executable. `RELENA_SIDECAR_ADDR` can point at an already-running compatible loopback helper instead. Bloomberg API access, entitlements, network access, and authentication remain the operator's responsibility; B-PIPE settings can be provided through `RELENA_BPIPE_HOST`, `RELENA_BPIPE_PORT`, `RELENA_BPIPE_AUTH_OPTIONS`, and, where required, `RELENA_BPIPE_TLS_CLIENT_CREDENTIALS`, `RELENA_BPIPE_TLS_CLIENT_CREDENTIALS_PASSWORD`, and `RELENA_BPIPE_TLS_TRUST_MATERIAL`. Do not commit credentials or put them in workbook formulas.
 
-Example launch sequence (replace B-PIPE host/auth settings with values provided by your Bloomberg administrator):
-
-```sh
-: "${RELENA_BPIPE_HOST:?Set the host provided by your Bloomberg administrator}"
-python3 sidecar/bloomberg.py
-```
-
-Set `RELENA_BPIPE_PORT`, `RELENA_BPIPE_AUTH_OPTIONS`, and the TLS variables first if your B-PIPE deployment requires them. In another terminal, launch the custom app:
-
-```sh
-RELENA_PROVIDER=bloomberg \
-RELENA_BLOOMBERG_SOURCE=desktop \
-cargo run -p gridcraft -- /path/to/workbook.xlsx
-```
+Bloomberg's API Library page states that its Linux and macOS ARM API libraries cannot connect Bloomberg Professional Terminal users through Desktop API; those builds are for Server API/B-PIPE. Use B-PIPE on macOS ARM. On a supported Windows Terminal setup, existing `=BDP(symbol, field, ...)` formulas default to Desktop API. Set `RELENA_BLOOMBERG_SOURCE=bpipe` to change that default, or use `=RELENA_BDP(source, symbol, field, ...)` to select `"desktop"` or `"bpipe"` per formula (the source may be a cell reference). Both sources keep independent cache keys. Bloomberg is the default provider; `RELENA_PROVIDER=mock` remains available for test data.
 
 ### Phase 5: Reporting and Repeatable Workflows
 

@@ -35,16 +35,6 @@ if "            relena::specs(),\n" not in text:
     text = text.replace(needle, replacement, 1)
 lib.write_text(text)
 
-functions_manifest = root / "crates/functions/Cargo.toml"
-text = functions_manifest.read_text()
-dependency = "serde_json = { workspace = true }\n"
-if dependency not in text:
-    anchor = "regex = { workspace = true }\n"
-    if anchor not in text:
-        raise SystemExit("Could not locate GridCraft JSON dependency insertion point")
-    text = text.replace(anchor, anchor + dependency, 1)
-functions_manifest.write_text(text)
-
 relena = root / "crates/functions/src/relena.rs"
 text = relena.read_text()
 text = text.replace(
@@ -75,7 +65,8 @@ anchor = """        self.app.with_agent_input(|app| {
         });
 """
 integration = anchor + """        // Relena feed polling.
-        let provider = std::env::var("RELENA_PROVIDER").unwrap_or_default();
+        let provider = std::env::var("RELENA_PROVIDER")
+            .unwrap_or_else(|_| "bloomberg".to_string());
         let mock_provider = provider.eq_ignore_ascii_case("mock");
         let bloomberg_provider = provider.eq_ignore_ascii_case("bloomberg");
         if mock_provider || bloomberg_provider {
@@ -94,10 +85,34 @@ integration = anchor + """        // Relena feed polling.
             }
         }
         if bloomberg_provider {
-            let address = std::env::var("RELENA_SIDECAR_ADDR")
-                .unwrap_or_else(|_| "127.0.0.1:19841".to_string());
-            if let Err(error) = gridcraft_functions::relena::dispatch_bdp_requests(&address) {
-                log::error!("Relena Bloomberg transport could not dispatch requests: {error}");
+            match gridcraft_functions::relena::has_queued_bdp_requests() {
+                Ok(true) => {
+                    static SIDECAR_START: std::sync::OnceLock<
+                        Result<String, gridcraft_functions::relena::FeedError>,
+                    > = std::sync::OnceLock::new();
+                    match SIDECAR_START.get_or_init(
+                        gridcraft_functions::relena::ensure_bloomberg_sidecar_started,
+                    ) {
+                        Ok(address) => {
+                            if let Err(error) =
+                                gridcraft_functions::relena::dispatch_bdp_requests(address)
+                            {
+                                log::error!(
+                                    "Relena Bloomberg transport could not dispatch requests: {error}"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            static SIDECAR_START_ERROR_LOGGED: std::sync::OnceLock<()> =
+                                std::sync::OnceLock::new();
+                            if SIDECAR_START_ERROR_LOGGED.set(()).is_ok() {
+                                log::error!("Relena Bloomberg sidecar failed to start: {error}");
+                            }
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => log::error!("Relena BDP queue status failed: {error}"),
             }
         }
         match gridcraft_functions::relena::take_update_flag() {

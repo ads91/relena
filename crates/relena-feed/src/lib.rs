@@ -3,12 +3,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{OnceLock, RwLock, mpsc};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Mutex, OnceLock, RwLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use gridcraft_core::{CellError, Value};
 use gridcraft_functions::{Arg, Ctx, FnSpec};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SubscriptionKey {
@@ -32,13 +36,6 @@ impl BloombergSource {
             "desktop" | "terminal" => Ok(BloombergSource::Desktop),
             "bpipe" => Ok(BloombergSource::Bpipe),
             _ => Err(CellError::Value),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            BloombergSource::Desktop => "desktop",
-            BloombergSource::Bpipe => "bpipe",
         }
     }
 }
@@ -65,6 +62,7 @@ pub enum FeedError {
     StorePoisoned,
     InvalidAddress(String),
     WorkerStart(String),
+    SidecarStart(String),
 }
 
 impl std::fmt::Display for FeedError {
@@ -76,6 +74,9 @@ impl std::fmt::Display for FeedError {
             }
             FeedError::WorkerStart(error) => {
                 write!(f, "could not start Relena transport worker: {error}")
+            }
+            FeedError::SidecarStart(error) => {
+                write!(f, "could not start Bloomberg sidecar: {error}")
             }
         }
     }
@@ -183,6 +184,13 @@ pub fn take_bdp_requests() -> Result<Vec<BdpRequest>, FeedError> {
         .collect())
 }
 
+pub fn has_queued_bdp_requests() -> Result<bool, FeedError> {
+    store()
+        .read()
+        .map(|store| !store.requests.is_empty())
+        .map_err(|_| FeedError::StorePoisoned)
+}
+
 /// Indicates that at least one provider value has arrived since the caller last checked.
 pub fn take_update_flag() -> Result<bool, FeedError> {
     let mut store = store().write().map_err(|_| FeedError::StorePoisoned)?;
@@ -219,9 +227,126 @@ pub fn mock_respond_to_pending_number(value: f64) -> Result<bool, FeedError> {
     mock_respond_to_pending(Value::Number(value))
 }
 
+struct BloombergSidecarProcess {
+    child: Child,
+    _stdin: ChildStdin,
+    address: String,
+}
+
+static SIDECAR_PROCESS: OnceLock<Result<Mutex<BloombergSidecarProcess>, String>> = OnceLock::new();
+
+/// Starts the bundled native sidecar once. Its stdin pipe closes when GridCraft exits, which
+/// tells the helper to shut down without leaving a background process behind.
+pub fn ensure_bloomberg_sidecar_started() -> Result<String, FeedError> {
+    if let Some(address) = std::env::var_os("RELENA_SIDECAR_ADDR") {
+        let address = address
+            .into_string()
+            .map_err(|_| FeedError::SidecarStart("sidecar address is not valid Unicode".into()));
+        let address = address?;
+        address
+            .parse::<SocketAddr>()
+            .map_err(|error| FeedError::InvalidAddress(error.to_string()))?;
+        return Ok(address);
+    }
+
+    let result = SIDECAR_PROCESS.get_or_init(|| {
+        let executable = match std::env::var_os("RELENA_BLOOMBERG_SIDECAR") {
+            Some(path) => std::path::PathBuf::from(path),
+            None => {
+                let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
+                let directory = current_exe
+                    .parent()
+                    .ok_or_else(|| "GridCraft executable has no parent directory".to_string())?;
+                #[cfg(windows)]
+                let filename = "relena-bloomberg-sidecar.exe";
+                #[cfg(not(windows))]
+                let filename = "relena-bloomberg-sidecar";
+                directory.join(filename)
+            }
+        };
+        let mut command = Command::new(&executable);
+        command
+            .arg("--port")
+            .arg("0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("{}: {error}", executable.display()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "sidecar stdin pipe was not available".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "sidecar stdout pipe was not available".to_string())?;
+        let (ready_sender, ready_receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("relena-sidecar-startup".to_string())
+            .spawn(move || {
+                let mut line = String::new();
+                let result = BufReader::new(stdout)
+                    .read_line(&mut line)
+                    .map(|_| line)
+                    .map_err(|error| error.to_string());
+                let _ = ready_sender.send(result);
+            })
+            .map_err(|error| format!("could not start sidecar readiness reader: {error}"))?;
+        let ready_line = match ready_receiver.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("sidecar did not become ready: {error}"));
+            }
+        };
+        let port = ready_line
+            .strip_prefix("READY ")
+            .and_then(|port| port.trim().parse::<u16>().ok())
+            .filter(|port| *port > 0)
+            .ok_or_else(|| {
+                let _ = child.kill();
+                let _ = child.wait();
+                format!("sidecar returned an invalid readiness line: {ready_line:?}")
+            })?;
+        Ok(Mutex::new(BloombergSidecarProcess {
+            child,
+            _stdin: stdin,
+            address: format!("127.0.0.1:{port}"),
+        }))
+    });
+    let mut process = result
+        .as_ref()
+        .map_err(|error| FeedError::SidecarStart(error.clone()))?
+        .lock()
+        .map_err(|_| FeedError::SidecarStart("sidecar process lock was poisoned".into()))?;
+    if let Some(status) = process
+        .child
+        .try_wait()
+        .map_err(|error| FeedError::SidecarStart(error.to_string()))?
+    {
+        return Err(FeedError::SidecarStart(format!(
+            "sidecar exited unexpectedly with status {status}"
+        )));
+    }
+    Ok(process.address.clone())
+}
+
 static TRANSPORT: OnceLock<Result<mpsc::Sender<BdpRequest>, FeedError>> = OnceLock::new();
 
-/// Starts the loopback JSON-lines client once and dispatches newly queued BDP requests to it.
+/// Starts the loopback client once and dispatches newly queued BDP requests to it.
 /// Network I/O and retries run on a worker thread, never during formula evaluation or UI logic.
 pub fn dispatch_bdp_requests(address: &str) -> Result<usize, FeedError> {
     address
@@ -282,7 +407,7 @@ fn transport_worker(address: String, receiver: mpsc::Receiver<BdpRequest>) {
                         "Bloomberg {:?} request for {} / {} failed: {message}",
                         request.source, request.symbol, request.field
                     );
-                    let _ = publish_bdp_from(
+                    if let Err(error) = publish_bdp_from(
                         request.source,
                         &request.symbol,
                         &request.field,
@@ -292,7 +417,9 @@ fn transport_worker(address: String, receiver: mpsc::Receiver<BdpRequest>) {
                             .map(|(k, v)| (k.as_str(), v.as_str()))
                             .collect::<Vec<_>>(),
                         Value::Error(CellError::NA),
-                    );
+                    ) {
+                        eprintln!("Relena could not publish Bloomberg request failure: {error}");
+                    }
                     break;
                 }
                 Err(error) => {
@@ -322,70 +449,151 @@ fn request_sidecar(
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
         .map_err(|error| error.to_string())?;
-    let overrides: Vec<&str> = request
-        .overrides
-        .iter()
-        .flat_map(|(name, value)| [name.as_str(), value.as_str()])
-        .collect();
-    let payload = serde_json::json!({
-        "source": request.source.as_str(),
-        "symbol": request.symbol,
-        "field": request.field,
-        "overrides": overrides,
-    });
-    let payload = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
-    if payload.len() > 1_048_576 {
+    let mut frame = Vec::new();
+    if let Err(error) = write_request_frame(&mut frame, request) {
+        return Ok(Err(error.to_string()));
+    }
+    if frame.len() > 1_048_576 {
         return Ok(Err(
             "request exceeds the 1 MiB sidecar protocol limit".to_string()
         ));
     }
     stream
-        .write_all(&payload)
+        .write_all(&frame)
         .map_err(|error| error.to_string())?;
-    stream.write_all(b"\n").map_err(|error| error.to_string())?;
-
-    let mut response = String::new();
-    BufReader::new(stream)
-        .take(1_048_577)
-        .read_line(&mut response)
-        .map_err(|error| error.to_string())?;
-    if response.is_empty() {
-        return Err("sidecar closed the connection without a response".to_string());
-    }
-    if response.len() > 1_048_576 {
-        return Ok(Err(
-            "sidecar response exceeds the 1 MiB protocol limit".to_string()
-        ));
-    }
-    let response: serde_json::Value =
-        serde_json::from_str(&response).map_err(|error| error.to_string())?;
-    if response.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
-        return Ok(Err(response
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown Bloomberg error")
-            .to_string()));
-    }
-    let Some(value) = response.get("value") else {
-        return Ok(Err("sidecar response is missing `value`".to_string()));
-    };
-    Ok(json_to_value(value).map_err(|error| error.to_string()))
+    read_response_frame(&mut stream)
 }
 
-fn json_to_value(value: &serde_json::Value) -> Result<Value, String> {
-    match value {
-        serde_json::Value::Null => Ok(Value::Empty),
-        serde_json::Value::Bool(value) => Ok(Value::Bool(*value)),
-        serde_json::Value::Number(value) => value
-            .as_f64()
-            .filter(|value| value.is_finite())
-            .map(Value::Number)
-            .ok_or_else(|| "Bloomberg returned an invalid number".to_string()),
-        serde_json::Value::String(value) => Ok(Value::text(value.clone())),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-            Ok(Value::text(value.to_string()))
-        }
+fn write_request_frame(writer: &mut impl Write, request: &BdpRequest) -> std::io::Result<()> {
+    writer.write_all(b"RBDP")?;
+    writer.write_all(&[match request.source {
+        BloombergSource::Desktop => 0,
+        BloombergSource::Bpipe => 1,
+    }])?;
+    write_frame_string(writer, &request.symbol)?;
+    write_frame_string(writer, &request.field)?;
+    let override_count = u32::try_from(request.overrides.len())
+        .map_err(|_| std::io::Error::other("too many Bloomberg overrides"))?;
+    write_frame_u32(writer, override_count)?;
+    for (name, value) in &request.overrides {
+        write_frame_string(writer, name)?;
+        write_frame_string(writer, value)?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn read_request_frame(reader: &mut impl Read) -> Result<BdpRequest, String> {
+    let mut magic = [0; 4];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|error| error.to_string())?;
+    if &magic != b"RBDP" {
+        return Err("invalid sidecar request frame".to_string());
+    }
+    let mut source = [0];
+    reader
+        .read_exact(&mut source)
+        .map_err(|error| error.to_string())?;
+    let source = match source[0] {
+        0 => BloombergSource::Desktop,
+        1 => BloombergSource::Bpipe,
+        _ => return Err("invalid Bloomberg source in request frame".to_string()),
+    };
+    let symbol = read_frame_string(reader)?;
+    let field = read_frame_string(reader)?;
+    let override_count = read_frame_u32(reader)? as usize;
+    if override_count > 256 {
+        return Err("sidecar request contains too many overrides".to_string());
+    }
+    let mut overrides = Vec::with_capacity(override_count);
+    for _ in 0..override_count {
+        overrides.push((read_frame_string(reader)?, read_frame_string(reader)?));
+    }
+    Ok(BdpRequest {
+        source,
+        symbol,
+        field,
+        overrides,
+    })
+}
+
+fn read_response_frame(reader: &mut impl Read) -> Result<Result<Value, String>, String> {
+    let mut magic = [0; 4];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|error| error.to_string())?;
+    if &magic != b"RBRP" {
+        return Err("invalid sidecar response frame".to_string());
+    }
+    let mut status = [0];
+    reader
+        .read_exact(&mut status)
+        .map_err(|error| error.to_string())?;
+    if status[0] != 0 {
+        return Ok(Err(read_frame_string(reader)?));
+    }
+    let mut value_type = [0];
+    reader
+        .read_exact(&mut value_type)
+        .map_err(|error| error.to_string())?;
+    let value = read_frame_string(reader)?;
+    let value = match value_type[0] {
+        0 => {
+            let number = value
+                .parse::<f64>()
+                .map_err(|error| format!("Bloomberg returned an invalid number: {error}"))?;
+            if !number.is_finite() {
+                return Ok(Err("Bloomberg returned a non-finite number".to_string()));
+            }
+            Value::Number(number)
+        }
+        1 => match value.as_str() {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => return Ok(Err("Bloomberg returned an invalid boolean".to_string())),
+        },
+        2 if value.is_empty() => Value::Empty,
+        3 => Value::text(value),
+        _ => return Err("invalid value type in sidecar response".to_string()),
+    };
+    Ok(Ok(value))
+}
+
+fn write_frame_string(writer: &mut impl Write, value: &str) -> std::io::Result<()> {
+    if value.len() > 1_048_576 {
+        return Err(std::io::Error::other(
+            "sidecar frame field exceeds the 1 MiB limit",
+        ));
+    }
+    let length = u32::try_from(value.len())
+        .map_err(|_| std::io::Error::other("sidecar frame field is too long"))?;
+    write_frame_u32(writer, length)?;
+    writer.write_all(value.as_bytes())
+}
+
+fn read_frame_string(reader: &mut impl Read) -> Result<String, String> {
+    let length = read_frame_u32(reader)? as usize;
+    if length > 1_048_576 {
+        return Err("sidecar frame field exceeds the 1 MiB limit".to_string());
+    }
+    let mut bytes = vec![0; length];
+    reader
+        .read_exact(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
+fn write_frame_u32(writer: &mut impl Write, value: u32) -> std::io::Result<()> {
+    writer.write_all(&value.to_be_bytes())
+}
+
+fn read_frame_u32(reader: &mut impl Read) -> Result<u32, String> {
+    let mut bytes = [0; 4];
+    reader
+        .read_exact(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(u32::from_be_bytes(bytes))
 }
 
 fn text_arg(a: &[Arg], i: usize) -> Result<String, CellError> {
@@ -598,14 +806,12 @@ mod tests {
         let Some(address) = address else { return };
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
-            let mut line = String::new();
-            BufReader::new(&stream)
-                .read_line(&mut line)
-                .map_err(|error| error.to_string())?;
+            let request = read_request_frame(&mut stream)?;
             stream
-                .write_all(b"{\"ok\":true,\"value\":12.5}\n")
+                .write_all(b"RBRP\0\0")
                 .map_err(|error| error.to_string())?;
-            serde_json::from_str::<serde_json::Value>(&line).map_err(|error| error.to_string())
+            write_frame_string(&mut stream, "12.5").map_err(|error| error.to_string())?;
+            Ok::<_, String>(request)
         });
         let request = BdpRequest {
             source: BloombergSource::Bpipe,
@@ -618,17 +824,47 @@ mod tests {
             request_sidecar(address, &request),
             Ok(Ok(Value::Number(12.5)))
         );
-        let sent = server
+        let received = server
             .join()
             .unwrap_or_else(|_| Err("server thread panicked".to_string()));
+        assert_eq!(received.ok(), Some(request));
+    }
+
+    #[test]
+    fn sidecar_response_decodes_scalar_values_and_provider_errors() {
+        let mut number = b"RBRP\0\0".to_vec();
+        write_frame_string(&mut number, "123.75").unwrap();
         assert_eq!(
-            sent.ok(),
-            Some(serde_json::json!({
-                "source": "bpipe",
-                "symbol": "IBM US Equity",
-                "field": "PX_LAST",
-                "overrides": ["PricingSource", "X"]
-            }))
+            read_response_frame(&mut number.as_slice()),
+            Ok(Ok(Value::Number(123.75)))
+        );
+
+        let mut boolean = b"RBRP\0\x01".to_vec();
+        write_frame_string(&mut boolean, "true").unwrap();
+        assert_eq!(
+            read_response_frame(&mut boolean.as_slice()),
+            Ok(Ok(Value::Bool(true)))
+        );
+
+        let mut text = b"RBRP\0\x03".to_vec();
+        write_frame_string(&mut text, "IBM").unwrap();
+        assert_eq!(
+            read_response_frame(&mut text.as_slice()),
+            Ok(Ok(Value::text("IBM")))
+        );
+
+        let mut empty = b"RBRP\0\x02".to_vec();
+        write_frame_string(&mut empty, "").unwrap();
+        assert_eq!(
+            read_response_frame(&mut empty.as_slice()),
+            Ok(Ok(Value::Empty))
+        );
+
+        let mut error = b"RBRP\x01".to_vec();
+        write_frame_string(&mut error, "no entitlement").unwrap();
+        assert_eq!(
+            read_response_frame(&mut error.as_slice()),
+            Ok(Err("no entitlement".to_string()))
         );
     }
 
@@ -638,6 +874,25 @@ mod tests {
             dispatch_bdp_requests("not-an-address"),
             Err(FeedError::InvalidAddress(_))
         ));
+    }
+
+    #[test]
+    #[ignore = "requires the Bloomberg native sidecar binary"]
+    fn bundled_native_sidecar_starts_and_exchanges_requests() {
+        let address = ensure_bloomberg_sidecar_started().expect("native sidecar should start");
+        let address = address
+            .parse::<SocketAddr>()
+            .expect("sidecar should report a socket address");
+        let request = BdpRequest {
+            source: BloombergSource::Bpipe,
+            symbol: "IBM US Equity".to_string(),
+            field: "PX_LAST".to_string(),
+            overrides: Vec::new(),
+        };
+        assert_eq!(
+            request_sidecar(address, &request),
+            Ok(Err("B-PIPE host is not configured".to_string()))
+        );
     }
 
     #[test]
