@@ -120,9 +120,10 @@ Provide visual actions that produce formulas or intermediate table steps:
   - Bloomberg: `=BDP(symbol, field, [overrides])`, `=BDH(...)`, `=BDS(...)`
   - LSEG / Refinitiv: `=RDP(symbol, field, [overrides])`, `=RDH(...)`
 - Formula evaluation must never block on network or IPC I/O.
-- Uncached requests should register a subscription and return `#N/A Requesting...` until data arrives.
+- Uncached requests should register a deduplicated subscription and return `#N/A` until data arrives.
 - Deduplicate identical provider, symbol, field, and override requests.
 - Support independent provider routing and a built-in mock provider for demos and CI.
+- When a provider publishes a value, recalculate formulas so the updated result and its dependents appear without manual intervention.
 - Expose connection and refresh status in formulas and in a visible workbook data panel.
 
 #### FR-8: Data Provenance and Auditability
@@ -298,6 +299,10 @@ relena-gridcraft/
 2. Add `MKT`, `MKTH`, Bloomberg aliases, and LSEG aliases.
 3. Implement provider sidecars and refresh controls.
 4. Add provenance and data-status views.
+
+The initial `BDP` increment uses an asynchronous request queue, an in-memory response cache, and an opt-in mock provider (`RELENA_PROVIDER=mock`). Provider responses request a workbook recalculation. A Bloomberg Terminal sidecar and its transport remain a separate integration milestone; mock values are test data, not market quotes.
+
+To run the desktop build with the mock provider, use `RELENA_PROVIDER=mock RELENA_MOCK_VALUE=123.45 cargo run --release -p gridcraft -- /path/to/workbook.xlsx` from the generated `vendor/gridcraft` directory. Every unresolved BDP request receives the configured mock number; without mock mode, unresolved requests remain `#N/A`.
 
 ### Phase 5: Reporting and Repeatable Workflows
 
