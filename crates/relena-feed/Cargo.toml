@@ -7,4 +7,5 @@ publish = false
 [dependencies]
 gridcraft-core = { git = "https://github.com/storytold/gridcraft", package = "gridcraft-core" }
 gridcraft-functions = { git = "https://github.com/storytold/gridcraft", package = "gridcraft-functions" }
+serde_json = "1"
 

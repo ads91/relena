@@ -6,7 +6,7 @@
 | **Companion Crate** | `relena-feed` (Multi-Vendor Market Data Layer) |
 | **Status** | Draft / Architecture Baseline |
 | **Target Host Engine** | `storytold/gridcraft` (Rust `edition = "2024"`, `rustc >= 1.95`) |
-| **Supported Data Sources** | Bloomberg (`bbg`), LSEG / Refinitiv (`lseg`), Generic REST/WS (`custom`), CSV/Excel import, Synthetic (`mock`) |
+| **Supported Data Sources** | Bloomberg (`bbg`), LSEG / Refinitiv (`lseg`), Godel Terminal, Generic REST/WS (`custom`), CSV/Excel import, Synthetic (`mock`) |
 | **Primary Targets** | Native Desktop (`macOS`, `Windows`, `Linux`) & Browser WebAssembly (`wasm32-unknown-unknown`) |
 | **CI/CD Environment** | GitHub Actions (`ubuntu-latest` official runners, no proprietary vendor SDKs in CI) |
 
@@ -119,6 +119,7 @@ Provide visual actions that produce formulas or intermediate table steps:
 - Provide familiar vendor aliases:
   - Bloomberg: `=BDP(symbol, field, [overrides])`, `=BDH(...)`, `=BDS(...)`
   - LSEG / Refinitiv: `=RDP(symbol, field, [overrides])`, `=RDH(...)`
+  - Godel Terminal: `=GDP(symbol, field, [credential_source])`, `=GDH(symbol, field, from, stop, [frequency], [credential_source])`
 - Formula evaluation must never block on network or IPC I/O.
 - Uncached requests should register a deduplicated subscription and return `#N/A` until data arrives.
 - Deduplicate identical provider, symbol, field, and override requests.
@@ -323,6 +324,23 @@ cmake --install vendor/gridcraft/target/bloomberg-sidecar \
 For development, set `RELENA_BLOOMBERG_SIDECAR` to the helper's path if it is not beside the GridCraft executable. `RELENA_SIDECAR_ADDR` can point at an already-running compatible loopback helper instead. Bloomberg API access, entitlements, network access, and authentication remain the operator's responsibility; B-PIPE settings can be provided through `RELENA_BPIPE_HOST`, `RELENA_BPIPE_PORT`, `RELENA_BPIPE_AUTH_OPTIONS`, and, where required, `RELENA_BPIPE_TLS_CLIENT_CREDENTIALS`, `RELENA_BPIPE_TLS_CLIENT_CREDENTIALS_PASSWORD`, and `RELENA_BPIPE_TLS_TRUST_MATERIAL`. Do not commit credentials or put them in workbook formulas.
 
 Bloomberg's API Library page states that its Linux and macOS ARM API libraries cannot connect Bloomberg Professional Terminal users through Desktop API; those builds are for Server API/B-PIPE. Use B-PIPE on macOS ARM. On a supported Windows Terminal setup, existing `=BDP(symbol, field, ...)` formulas default to Desktop API. Set `RELENA_BLOOMBERG_SOURCE=bpipe` to change that default, or use `=RELENA_BDP(source, symbol, field, ...)` to select `"desktop"` or `"bpipe"` per formula (the source may be a cell reference). Both sources keep independent cache keys. Bloomberg is the default provider; `RELENA_PROVIDER=mock` remains available for test data.
+
+#### Godel Terminal formulas
+
+The desktop overlay provides asynchronous `GDP` and `GDH` formulas backed by Godel's `POST /v1-beta/panels` endpoint:
+
+```text
+=GDP("AAPL:US", "PRICE")
+=GDP(A2, B2, "keychain")
+=GDH("AAPL:US", "PRICE", DATE(2025,1,1), DATE(2025,2,1), "1D", "file")
+=GDH("AAPL:US", "PRICE", DATE(2025,1,1), DATE(2025,2,1), "file")
+```
+
+`GDP` returns the latest value. `GDH` returns a two-column spilled table (`Date`, then the requested field); dates are ISO-8601 UTC text, and the `stop` date is exclusive. Historical requests default to `1D`. When omitting frequency, the credential source can be supplied as the fifth argument as shown above. Godel's `1S`, `1M` (one minute), and `1H` frequencies require its Intraday Price History add-on.
+
+The optional credential source is a non-secret selector: `"auto"`, `"keychain"`, `"file"`, or `"environment"`. Auto tries the OS keychain, `.secrets/godel-terminal-api-key` (or `GODEL_API_KEY_FILE`), then `GODEL_API_KEY`. The app's **Godel API key...** control saves the key directly to the OS keychain and refreshes formulas; **Refresh Godel data** clears the local response cache. No API key is placed in a formula or workbook. Formula results are cached until refreshed, and requests are paced to stay within Godel's published 60-requests-per-minute limit. HTTP failures are logged and surfaced as cell errors. Historical responses that require Godel cursor paging currently return an error; narrow the date range.
+
+This adapter is currently native-desktop only; it has not been tested against a live Godel account. The formula queue, response decoding, and request-body construction have offline tests. Do not send a Godel key to a browser build: a hosted GridCraft deployment needs a server-side credential/proxy design instead.
 
 ### Phase 5: Reporting and Repeatable Workflows
 
