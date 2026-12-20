@@ -205,7 +205,3 @@ fabric.properties
 
 # Secrets
 .secrets/
-
-# runguard
-.guard_lock
-.guard_state.json
