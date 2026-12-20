@@ -65,10 +65,14 @@ anchor = """        self.app.with_agent_input(|app| {
         });
 """
 integration = anchor + """        // Relena feed polling.
-        let mock_provider = std::env::var("RELENA_PROVIDER")
-            .is_ok_and(|provider| provider.eq_ignore_ascii_case("mock"));
-        if mock_provider {
+        let provider = std::env::var("RELENA_PROVIDER")
+            .unwrap_or_else(|_| "bloomberg".to_string());
+        let mock_provider = provider.eq_ignore_ascii_case("mock");
+        let bloomberg_provider = provider.eq_ignore_ascii_case("bloomberg");
+        if mock_provider || bloomberg_provider {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if mock_provider {
             let value = std::env::var("RELENA_MOCK_VALUE")
                 .unwrap_or_else(|_| "100.0".to_string())
                 .parse::<f64>();
@@ -78,6 +82,37 @@ integration = anchor + """        // Relena feed polling.
                     Err(error) => log::error!("Relena mock provider failed: {error}"),
                 },
                 Err(error) => log::error!("Invalid RELENA_MOCK_VALUE: {error}"),
+            }
+        }
+        if bloomberg_provider {
+            match gridcraft_functions::relena::has_queued_bdp_requests() {
+                Ok(true) => {
+                    static SIDECAR_START: std::sync::OnceLock<
+                        Result<String, gridcraft_functions::relena::FeedError>,
+                    > = std::sync::OnceLock::new();
+                    match SIDECAR_START.get_or_init(
+                        gridcraft_functions::relena::ensure_bloomberg_sidecar_started,
+                    ) {
+                        Ok(address) => {
+                            if let Err(error) =
+                                gridcraft_functions::relena::dispatch_bdp_requests(address)
+                            {
+                                log::error!(
+                                    "Relena Bloomberg transport could not dispatch requests: {error}"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            static SIDECAR_START_ERROR_LOGGED: std::sync::OnceLock<()> =
+                                std::sync::OnceLock::new();
+                            if SIDECAR_START_ERROR_LOGGED.set(()).is_ok() {
+                                log::error!("Relena Bloomberg sidecar failed to start: {error}");
+                            }
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => log::error!("Relena BDP queue status failed: {error}"),
             }
         }
         match gridcraft_functions::relena::take_update_flag() {
@@ -95,14 +130,14 @@ anchor_at = text.find(anchor)
 if anchor_at < 0:
     raise SystemExit("Could not locate GridCraft app logic integration point")
 body_start = anchor_at + len(anchor)
-body_end = text.find("\n    }\n    /// Forwards raw input", body_start)
+body_end = text.find("    }\n    /// Forwards raw input", body_start)
 if body_end < 0:
     raise SystemExit("Could not locate end of GridCraft app logic method")
 body = text[body_start:body_end]
-if "Relena mock update recalculation failed" in body:
+if "// Relena feed polling." in body:
     text = text[:body_start] + integration[len(anchor):] + text[body_end:]
-elif "// Relena feed polling." not in body:
-    text = text[:body_start] + integration[len(anchor):] + body
+else:
+    text = text[:body_start] + integration[len(anchor):] + body + text[body_end:]
 app_main.write_text(text)
 PY
 
