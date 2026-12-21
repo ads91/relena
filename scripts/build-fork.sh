@@ -128,7 +128,7 @@ if "gridcraft-core = { workspace = true }\n" not in text:
     if dependency not in text:
         raise SystemExit("Could not locate desktop core dependency insertion point")
     text = text.replace(dependency, dependency + "gridcraft-core = { workspace = true }\n", 1)
-native_anchor = "craft-automation = { workspace = true, features = [\"agents\", \"ui\"] }\n"
+native_anchor = "gridcraft-mcp = { workspace = true }\n"
 native_dependencies = """reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 """
 if "reqwest = { version = \"0.13\"" not in text:
@@ -154,13 +154,23 @@ if "mod godel;" not in text:
     if anchor not in text:
         raise SystemExit("Could not locate desktop module insertion point")
     text = text.replace(anchor, anchor + "mod godel;\n", 1)
-anchor = """        self.app.with_agent_input(|app| {
+modern_logic_anchor = """        self.app.with_agent_input(|app| {
             app.logic(ctx);
             windows.logic(app, ctx);
             app.close_path(ctx);
         });
 """
-integration = anchor + """        // Relena feed polling.
+legacy_logic_anchor = """        self.app.logic(ctx);
+        self.windows.logic(&mut self.app, ctx);
+        self.app.close_path(ctx);
+"""
+if modern_logic_anchor in text:
+    logic_anchor = modern_logic_anchor
+elif legacy_logic_anchor in text:
+    logic_anchor = legacy_logic_anchor
+else:
+    raise SystemExit("Could not locate GridCraft app logic integration point")
+integration = logic_anchor + """        // Relena feed polling.
         let provider = std::env::var("RELENA_PROVIDER")
             .unwrap_or_else(|_| "bloomberg".to_string());
         let mock_provider = provider.eq_ignore_ascii_case("mock");
@@ -222,16 +232,14 @@ integration = anchor + """        // Relena feed polling.
             Err(error) => log::error!("Relena update status failed: {error}"),
         }
 """
-anchor_at = text.find(anchor)
-if anchor_at < 0:
-    raise SystemExit("Could not locate GridCraft app logic integration point")
-body_start = anchor_at + len(anchor)
+anchor_at = text.find(logic_anchor)
+body_start = anchor_at + len(logic_anchor)
 body_end = text.find("    }\n    /// Forwards raw input", body_start)
 if body_end < 0:
     raise SystemExit("Could not locate end of GridCraft app logic method")
 body = text[body_start:body_end]
 if "// Relena feed polling." not in body:
-    body = integration[len(anchor):]
+    body = integration[len(logic_anchor):]
 update_block = """        let mut relena_updated = false;
         match gridcraft_functions::relena::take_update_flag() {
             Ok(updated) => relena_updated |= updated,
@@ -290,8 +298,21 @@ if "godel::ui(ui.ctx());" in text:
     text = text.replace("godel::ui(ui.ctx());", "godel::ui(ui);", 1)
 elif "godel::ui(ui);" not in text:
     if ui_anchor not in text:
-        raise SystemExit("Could not locate desktop UI integration point")
-    text = text.replace(ui_anchor, ui_replacement, 1)
+        legacy_ui_anchor = """        gridcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        self.windows.show(&mut self.app, ui);
+"""
+        if legacy_ui_anchor not in text:
+            raise SystemExit("Could not locate desktop UI integration point")
+        text = text.replace(
+            legacy_ui_anchor,
+            """        gridcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        godel::ui(ui);
+        self.windows.show(&mut self.app, ui);
+""",
+            1,
+        )
+    else:
+        text = text.replace(ui_anchor, ui_replacement, 1)
 app_main.write_text(text)
 
 ribbon = root / "crates/ui-egui/src/ribbon.rs"

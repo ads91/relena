@@ -24,8 +24,8 @@ Every push to `master` builds a macOS universal `.dmg` and Windows x64 `.msi` wi
 overlay, then creates a GitHub Release only after both installers succeed. Tags use strict
 SemVer-compatible CalVer `YY.M.N`: the month is unpadded and the micro number starts at `0` and
 increments for each release that month (for example, `26.12.0`, then `26.12.1`). The workflow pins
-the upstream GridCraft snapshot currently validated with the overlay; the upstream `v0.20.0`
-release predates changes required by the overlay. The same CalVer is embedded in the installers.
+the stable upstream GridCraft `v0.20.0` release, validated with the overlay. The same CalVer is
+embedded in the installers.
 
 These initial packages are not developer-signed. macOS uses ad-hoc signing without notarization;
 Windows installers are unsigned, so Gatekeeper or SmartScreen may show security warnings. Signed,
