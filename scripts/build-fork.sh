@@ -16,6 +16,8 @@ cp "${repo_root}/crates/relena-feed/src/godel.rs" \
   "${vendor_dir}/crates/functions/src/relena/godel.rs"
 cp "${repo_root}/apps/gridcraft/src/godel.rs" \
   "${vendor_dir}/apps/gridcraft/src/godel.rs"
+cp "${repo_root}/apps/gridcraft/src/godel_ribbon.rs" \
+  "${vendor_dir}/crates/ui-egui/src/ribbon/relena_godel.rs"
 
 export VENDOR_DIR="${vendor_dir}"
 python3 - <<'PY'
@@ -199,6 +201,12 @@ else:
         raise SystemExit("Could not locate original Relena update handling in app")
     body = body.replace(old_update, update_block, 1)
     body += "        godel::logic(ctx);\n"
+logic_call = "        godel::logic(ctx);\n"
+body = body.replace(logic_call, "")
+update_start = body.find("        let mut relena_updated = false;")
+if update_start < 0:
+    raise SystemExit("Could not locate combined Relena update handling")
+body = body[:update_start] + logic_call + body[update_start:]
 text = text[:body_start] + body + text[body_end:]
 ui_anchor = """        gridcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         let windows = &mut self.windows;
@@ -214,6 +222,41 @@ elif "godel::ui(ui);" not in text:
         raise SystemExit("Could not locate desktop UI integration point")
     text = text.replace(ui_anchor, ui_replacement, 1)
 app_main.write_text(text)
+
+ribbon = root / "crates/ui-egui/src/ribbon.rs"
+text = ribbon.read_text()
+if "mod relena_godel;" not in text:
+    anchor = "mod review;\n"
+    if anchor not in text:
+        raise SystemExit("Could not locate ribbon module insertion point")
+    text = text.replace(anchor, anchor + "mod relena_godel;\n", 1)
+if "use relena_godel::controls as godel_controls;" not in text:
+    anchor = "use review::review;\n"
+    if anchor not in text:
+        raise SystemExit("Could not locate ribbon import insertion point")
+    text = text.replace(anchor, anchor + "use relena_godel::controls as godel_controls;\n", 1)
+tabs_anchor = 'pub const TABS: &[&str] = &['
+tabs_start = text.find(tabs_anchor)
+if tabs_start < 0:
+    raise SystemExit("Could not locate ribbon tab list")
+tabs_end = text.find("];", tabs_start)
+if tabs_end < 0:
+    raise SystemExit("Could not locate end of ribbon tab list")
+tabs = text[tabs_start:tabs_end]
+if '"Godel"' not in tabs:
+    if '"Automate"' not in tabs:
+        raise SystemExit("Could not locate final ribbon tab insertion point")
+    text = text[:tabs_end].replace('"Automate"', '"Automate", "Godel"', 1) + text[tabs_end:]
+match_anchor = '                            "Automate" => automate(app, ui),\n'
+if '"Godel" => godel_controls(ui),' not in text:
+    if match_anchor not in text:
+        raise SystemExit("Could not locate ribbon tab handler insertion point")
+    text = text.replace(
+        match_anchor,
+        match_anchor + '                            "Godel" => godel_controls(ui),\n',
+        1,
+    )
+ribbon.write_text(text)
 PY
 
 cd "${vendor_dir}"

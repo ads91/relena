@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,16 @@ const KEYCHAIN_ACCOUNT: &str = "godel-terminal-api-key";
 const API_URL: &str = "https://api.godelterminal.com/v1-beta/panels";
 
 type RequestSender = mpsc::Sender<GodelRequest>;
+
+const KEY_DIALOG_ID: &str = "relena_godel_key_dialog";
+const REFRESH_REQUEST_ID: &str = "relena_godel_refresh_request";
+const AUTO_REFRESH_INTERVAL_ID: &str = "relena_godel_auto_refresh_interval";
+
+#[derive(Default)]
+struct AutoRefreshSchedule {
+    interval_seconds: u64,
+    deadline: Option<Instant>,
+}
 
 fn worker(ctx: &egui::Context) -> Result<&'static RequestSender, String> {
     static WORKER: OnceLock<Result<RequestSender, String>> = OnceLock::new();
@@ -40,6 +50,16 @@ fn worker(ctx: &egui::Context) -> Result<&'static RequestSender, String> {
 }
 
 pub fn logic(ctx: &egui::Context) {
+    let refresh_requested = ctx.data_mut(|data| {
+        data.remove_temp::<bool>(egui::Id::unique(REFRESH_REQUEST_ID))
+            .unwrap_or(false)
+    });
+    if refresh_requested && let Err(error) = clear_cache() {
+        log::error!("{error}");
+    }
+
+    auto_refresh(ctx);
+
     match godel::has_queued_requests() {
         Ok(true) => {
             let requests = match godel::take_requests() {
@@ -73,6 +93,81 @@ pub fn logic(ctx: &egui::Context) {
     }
 }
 
+fn auto_refresh(ctx: &egui::Context) {
+    static SCHEDULE: OnceLock<Mutex<AutoRefreshSchedule>> = OnceLock::new();
+    let interval_seconds = ctx.data(|data| {
+        data.get_temp::<u64>(egui::Id::unique(AUTO_REFRESH_INTERVAL_ID))
+            .unwrap_or(60)
+    });
+    let has_cached_latest = match godel::has_cached_latest() {
+        Ok(has_values) => has_values,
+        Err(error) => {
+            log::error!("Godel cache status failed: {error:?}");
+            return;
+        }
+    };
+    let has_pending_latest = match godel::has_pending_latest() {
+        Ok(has_values) => has_values,
+        Err(error) => {
+            log::error!("Godel pending request status failed: {error:?}");
+            return;
+        }
+    };
+    if interval_seconds == 0 || !has_cached_latest {
+        match SCHEDULE
+            .get_or_init(|| Mutex::new(AutoRefreshSchedule::default()))
+            .lock()
+        {
+            Ok(mut schedule) => {
+                schedule.interval_seconds = interval_seconds;
+                schedule.deadline = None;
+            }
+            Err(error) => log::error!("Godel refresh schedule lock failed: {error}"),
+        }
+        return;
+    }
+
+    let now = Instant::now();
+    let (refresh, wait) = match SCHEDULE
+        .get_or_init(|| Mutex::new(AutoRefreshSchedule::default()))
+        .lock()
+    {
+        Ok(mut schedule) => {
+            if schedule.interval_seconds != interval_seconds {
+                schedule.interval_seconds = interval_seconds;
+                schedule.deadline = None;
+            }
+            let deadline = *schedule
+                .deadline
+                .get_or_insert(now + Duration::from_secs(interval_seconds));
+            if now >= deadline {
+                if has_pending_latest {
+                    (false, Some(Duration::from_secs(1)))
+                } else {
+                    schedule.deadline = Some(now + Duration::from_secs(interval_seconds));
+                    (true, None)
+                }
+            } else {
+                (false, Some(deadline.saturating_duration_since(now)))
+            }
+        }
+        Err(error) => {
+            log::error!("Godel refresh schedule lock failed: {error}");
+            return;
+        }
+    };
+
+    if refresh {
+        match godel::refresh_latest_cache() {
+            Ok(refreshed) if refreshed > 0 => ctx.request_repaint(),
+            Ok(_) => {}
+            Err(error) => log::error!("Godel latest values could not be refreshed: {error:?}"),
+        }
+    } else if let Some(wait) = wait {
+        ctx.request_repaint_after(wait);
+    }
+}
+
 pub fn take_update_flag() -> Result<bool, String> {
     godel::take_update_flag().map_err(|error| format!("Godel update flag failed: {error:?}"))
 }
@@ -94,26 +189,12 @@ pub fn save_keychain_key(api_key: &str) -> Result<(), String> {
 
 pub fn ui(ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
-    let panel_id = ui.make_persistent_id("relena_godel_controls");
-    let dialog_id = panel_id.with("key_dialog");
-    let input_id = panel_id.with("key_input");
-    let status_id = panel_id.with("key_status");
-    let mut open = ctx.data(|data| data.get_temp::<bool>(dialog_id).unwrap_or(false));
-
-    egui::Panel::top("relena_godel_controls").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            if ui.button("Godel API key...").clicked() {
-                open = true;
-            }
-            if ui.button("Refresh Godel data").clicked() {
-                match clear_cache() {
-                    Ok(()) => ctx.request_repaint(),
-                    Err(error) => log::error!("{error}"),
-                }
-            }
-            ui.label("GDP/GDH source: auto, keychain, file, or environment");
-        });
-    });
+    let dialog_id = egui::Id::unique(KEY_DIALOG_ID);
+    let open_requested = ctx.data_mut(|data| data.remove_temp::<bool>(dialog_id).unwrap_or(false));
+    let input_id = dialog_id.with("key_input");
+    let status_id = dialog_id.with("key_status");
+    let mut open =
+        open_requested || ctx.data(|data| data.get_temp::<bool>(dialog_id).unwrap_or(false));
 
     if open {
         let mut api_key = ctx.data(|data| data.get_temp::<String>(input_id).unwrap_or_default());

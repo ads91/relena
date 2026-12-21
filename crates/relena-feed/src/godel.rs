@@ -74,10 +74,31 @@ pub fn publish(request: &GodelRequest, value: Value) -> Result<(), CellError> {
 pub fn clear_cache() -> Result<(), CellError> {
     let mut store = store().write().map_err(|_| CellError::Calc)?;
     store.values.clear();
-    store.pending.clear();
-    store.requests.clear();
     store.updated = true;
     Ok(())
+}
+
+pub fn has_cached_latest() -> Result<bool, CellError> {
+    store()
+        .read()
+        .map(|store| store.values.keys().any(|request| request.from.is_none()))
+        .map_err(|_| CellError::Calc)
+}
+
+pub fn has_pending_latest() -> Result<bool, CellError> {
+    store()
+        .read()
+        .map(|store| store.pending.iter().any(|request| request.from.is_none()))
+        .map_err(|_| CellError::Calc)
+}
+
+pub fn refresh_latest_cache() -> Result<usize, CellError> {
+    let mut store = store().write().map_err(|_| CellError::Calc)?;
+    let previous_len = store.values.len();
+    store.values.retain(|request, _| request.from.is_some());
+    let refreshed = previous_len - store.values.len();
+    store.updated |= refreshed > 0;
+    Ok(refreshed)
 }
 
 pub fn take_update_flag() -> Result<bool, CellError> {
@@ -440,5 +461,44 @@ mod tests {
         );
         assert_eq!(array.get(1, 1), Some(&Value::Number(100.5)));
         assert_eq!(array.get(2, 1), Some(&Value::Empty));
+    }
+
+    #[test]
+    fn automatic_refresh_invalidates_latest_values_but_keeps_history() {
+        let _guard = test_lock();
+        assert!(clear_cache().is_ok());
+        let latest = GodelRequest {
+            symbol: "LATEST:US".to_string(),
+            field: "PRICE".to_string(),
+            from: None,
+            stop: None,
+            frequency: None,
+            credential_source: CredentialSource::Auto,
+        };
+        let history = GodelRequest {
+            symbol: "HISTORY:US".to_string(),
+            field: "PRICE".to_string(),
+            from: Some("2025-01-01".to_string()),
+            stop: Some("2025-02-01".to_string()),
+            frequency: Some("1D".to_string()),
+            credential_source: CredentialSource::Auto,
+        };
+        assert!(publish(&latest, Value::Number(1.0)).is_ok());
+        assert!(publish(&history, Value::Number(2.0)).is_ok());
+        assert!(store().write().is_ok_and(|mut store| {
+            store.pending.insert(latest.clone());
+            true
+        }));
+        assert_eq!(has_pending_latest(), Ok(true));
+        assert!(store().write().is_ok_and(|mut store| {
+            store.pending.remove(&latest);
+            true
+        }));
+        assert_eq!(has_pending_latest(), Ok(false));
+        assert_eq!(refresh_latest_cache(), Ok(1));
+        let store = store().read();
+        assert!(store.as_ref().is_ok_and(
+            |store| !store.values.contains_key(&latest) && store.values.contains_key(&history)
+        ));
     }
 }
