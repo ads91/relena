@@ -53,6 +53,33 @@ if "use gridcraft_functions::" in text or "gridcraft_functions::Category" in tex
     raise SystemExit("Could not adapt Relena imports to GridCraft's in-crate API")
 relena.write_text(text)
 
+functions_lib = root / "crates/functions/src/lib.rs"
+text = functions_lib.read_text()
+sheet_uid_method = "    fn sheet_uid(&self) -> Option<u64> { None }\n"
+if sheet_uid_method not in text:
+    anchor = "    fn date_system(&self) -> DateSystem;\n"
+    if anchor not in text:
+        raise SystemExit("Could not locate formula context identity insertion point")
+    text = text.replace(
+        anchor,
+        anchor + "    /// Runtime identity of the sheet evaluating this formula, when available.\n" + sheet_uid_method,
+        1,
+    )
+functions_lib.write_text(text)
+
+calc_eval = root / "crates/calc/src/eval.rs"
+text = calc_eval.read_text()
+sheet_uid_impl = """    fn sheet_uid(&self) -> Option<u64> {
+        self.ev.host.workbook().sheet(self.ev.sheet).map(|sheet| sheet.uid.get())
+    }
+"""
+if sheet_uid_impl not in text:
+    anchor = "impl Ctx for FnCtx<'_, '_> {\n"
+    if anchor not in text:
+        raise SystemExit("Could not locate formula evaluator context implementation")
+    text = text.replace(anchor, anchor + sheet_uid_impl, 1)
+calc_eval.write_text(text)
+
 app_manifest = root / "apps/gridcraft/Cargo.toml"
 text = app_manifest.read_text()
 dependency = "gridcraft-functions = { workspace = true }\n"
@@ -201,7 +228,15 @@ else:
         raise SystemExit("Could not locate original Relena update handling in app")
     body = body.replace(old_update, update_block, 1)
     body += "        godel::logic(ctx);\n"
-logic_call = "        godel::logic(ctx);\n"
+logic_call = """        let refresh_sheets = self
+            .app
+            .session
+            .active()
+            .map(|doc| godel::refresh_sheets(&doc.wb))
+            .unwrap_or_default();
+        godel::logic(ctx, &refresh_sheets);
+"""
+body = body.replace("        godel::logic(ctx);\n", "")
 body = body.replace(logic_call, "")
 update_start = body.find("        let mut relena_updated = false;")
 if update_start < 0:
@@ -247,15 +282,16 @@ if '"Godel"' not in tabs:
     if '"Automate"' not in tabs:
         raise SystemExit("Could not locate final ribbon tab insertion point")
     text = text[:tabs_end].replace('"Automate"', '"Automate", "Godel"', 1) + text[tabs_end:]
-match_anchor = '                            "Automate" => automate(app, ui),\n'
-if '"Godel" => godel_controls(ui),' not in text:
-    if match_anchor not in text:
-        raise SystemExit("Could not locate ribbon tab handler insertion point")
-    text = text.replace(
-        match_anchor,
-        match_anchor + '                            "Godel" => godel_controls(ui),\n',
-        1,
-    )
+old_godel_match = '                            "Godel" => godel_controls(ui),\n'
+new_godel_match = '                            "Godel" => godel_controls(app, ui),\n'
+if new_godel_match not in text:
+    if old_godel_match in text:
+        text = text.replace(old_godel_match, new_godel_match, 1)
+    else:
+        match_anchor = '                            "Automate" => automate(app, ui),\n'
+        if match_anchor not in text:
+            raise SystemExit("Could not locate ribbon tab handler insertion point")
+        text = text.replace(match_anchor, match_anchor + new_godel_match, 1)
 ribbon.write_text(text)
 PY
 

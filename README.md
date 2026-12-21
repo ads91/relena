@@ -11,7 +11,4 @@
 
 ## Run Locally
 
-cd /Users/andrewsanderson/Documents/dev/relena-gridcraft
-./scripts/build-fork.sh
-cd vendor/gridcraft
-cargo run --release -p gridcraft
+cd /Users/andrewsanderson/Documents/dev/relena-gridcraft && ./scripts/build-fork.sh && cd vendorgridcraft && cargo run --release -p gridcraft

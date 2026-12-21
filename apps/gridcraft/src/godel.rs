@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
@@ -10,17 +11,48 @@ use serde_json::{Value as JsonValue, json};
 const KEYCHAIN_SERVICE: &str = "relena-gridcraft";
 const KEYCHAIN_ACCOUNT: &str = "godel-terminal-api-key";
 const API_URL: &str = "https://api.godelterminal.com/v1-beta/panels";
+pub const REFRESH_INTERVAL_NAME: &str = "_relena_godel_refresh_seconds";
+pub const DEFAULT_REFRESH_INTERVAL_SECONDS: u64 = 60;
 
 type RequestSender = mpsc::Sender<GodelRequest>;
 
 const KEY_DIALOG_ID: &str = "relena_godel_key_dialog";
 const REFRESH_REQUEST_ID: &str = "relena_godel_refresh_request";
-const AUTO_REFRESH_INTERVAL_ID: &str = "relena_godel_auto_refresh_interval";
 
 #[derive(Default)]
 struct AutoRefreshSchedule {
     interval_seconds: u64,
     deadline: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+pub struct RefreshSheet {
+    pub sheet_uid: u64,
+    pub interval_seconds: u64,
+}
+
+pub fn refresh_sheets(workbook: &gridcraft_engine::model::Workbook) -> Vec<RefreshSheet> {
+    workbook
+        .sheets
+        .iter()
+        .enumerate()
+        .map(|(index, sheet)| {
+            let interval_seconds = workbook
+                .names
+                .iter()
+                .find(|name| {
+                    name.name.eq_ignore_ascii_case(REFRESH_INTERVAL_NAME)
+                        && name.scope == Some(index)
+                })
+                .and_then(|name| name.formula.trim().parse::<u64>().ok())
+                .filter(|seconds| *seconds <= 86_400)
+                .unwrap_or(DEFAULT_REFRESH_INTERVAL_SECONDS);
+            RefreshSheet {
+                sheet_uid: sheet.uid.get(),
+                interval_seconds,
+            }
+        })
+        .collect()
 }
 
 fn worker(ctx: &egui::Context) -> Result<&'static RequestSender, String> {
@@ -49,16 +81,16 @@ fn worker(ctx: &egui::Context) -> Result<&'static RequestSender, String> {
         .map_err(Clone::clone)
 }
 
-pub fn logic(ctx: &egui::Context) {
-    let refresh_requested = ctx.data_mut(|data| {
-        data.remove_temp::<bool>(egui::Id::unique(REFRESH_REQUEST_ID))
-            .unwrap_or(false)
-    });
-    if refresh_requested && let Err(error) = clear_cache() {
-        log::error!("{error}");
+pub fn logic(ctx: &egui::Context, sheets: &[RefreshSheet]) {
+    let refresh_requested =
+        ctx.data_mut(|data| data.remove_temp::<u64>(egui::Id::unique(REFRESH_REQUEST_ID)));
+    if let Some(sheet_uid) = refresh_requested
+        && let Err(error) = godel::clear_cache_for_sheet(sheet_uid)
+    {
+        log::error!("Godel sheet cache could not be cleared: {error:?}");
     }
 
-    auto_refresh(ctx);
+    auto_refresh(ctx, sheets);
 
     match godel::has_queued_requests() {
         Ok(true) => {
@@ -93,77 +125,75 @@ pub fn logic(ctx: &egui::Context) {
     }
 }
 
-fn auto_refresh(ctx: &egui::Context) {
-    static SCHEDULE: OnceLock<Mutex<AutoRefreshSchedule>> = OnceLock::new();
-    let interval_seconds = ctx.data(|data| {
-        data.get_temp::<u64>(egui::Id::unique(AUTO_REFRESH_INTERVAL_ID))
-            .unwrap_or(60)
-    });
-    let has_cached_latest = match godel::has_cached_latest() {
-        Ok(has_values) => has_values,
-        Err(error) => {
-            log::error!("Godel cache status failed: {error:?}");
-            return;
-        }
-    };
-    let has_pending_latest = match godel::has_pending_latest() {
-        Ok(has_values) => has_values,
-        Err(error) => {
-            log::error!("Godel pending request status failed: {error:?}");
-            return;
-        }
-    };
-    if interval_seconds == 0 || !has_cached_latest {
-        match SCHEDULE
-            .get_or_init(|| Mutex::new(AutoRefreshSchedule::default()))
-            .lock()
-        {
-            Ok(mut schedule) => {
-                schedule.interval_seconds = interval_seconds;
-                schedule.deadline = None;
-            }
-            Err(error) => log::error!("Godel refresh schedule lock failed: {error}"),
-        }
-        return;
-    }
-
+fn auto_refresh(ctx: &egui::Context, sheets: &[RefreshSheet]) {
+    static SCHEDULES: OnceLock<Mutex<HashMap<u64, AutoRefreshSchedule>>> = OnceLock::new();
     let now = Instant::now();
-    let (refresh, wait) = match SCHEDULE
-        .get_or_init(|| Mutex::new(AutoRefreshSchedule::default()))
-        .lock()
-    {
-        Ok(mut schedule) => {
-            if schedule.interval_seconds != interval_seconds {
-                schedule.interval_seconds = interval_seconds;
-                schedule.deadline = None;
-            }
-            let deadline = *schedule
-                .deadline
-                .get_or_insert(now + Duration::from_secs(interval_seconds));
-            if now >= deadline {
-                if has_pending_latest {
-                    (false, Some(Duration::from_secs(1)))
-                } else {
-                    schedule.deadline = Some(now + Duration::from_secs(interval_seconds));
-                    (true, None)
+    let mut refresh = Vec::new();
+    let mut next_wake: Option<Duration> = None;
+    let statuses = sheets
+        .iter()
+        .map(|sheet| {
+            let has_cached = match godel::has_cached_latest_for_sheet(sheet.sheet_uid) {
+                Ok(has_cached) => has_cached,
+                Err(error) => {
+                    log::error!("Godel cache status failed: {error:?}");
+                    false
                 }
-            } else {
-                (false, Some(deadline.saturating_duration_since(now)))
-            }
-        }
+            };
+            let has_pending = match godel::has_pending_latest_for_sheet(sheet.sheet_uid) {
+                Ok(has_pending) => has_pending,
+                Err(error) => {
+                    log::error!("Godel pending request status failed: {error:?}");
+                    false
+                }
+            };
+            (*sheet, has_cached, has_pending)
+        })
+        .collect::<Vec<_>>();
+    let mut schedule = match SCHEDULES.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        Ok(schedule) => schedule,
         Err(error) => {
             log::error!("Godel refresh schedule lock failed: {error}");
             return;
         }
     };
+    schedule.retain(|sheet_uid, _| sheets.iter().any(|sheet| sheet.sheet_uid == *sheet_uid));
+    for (sheet, has_cached, has_pending) in statuses {
+        let interval_seconds = sheet.interval_seconds;
+        if interval_seconds == 0 || !has_cached {
+            schedule.remove(&sheet.sheet_uid);
+            continue;
+        }
+        let current = schedule.entry(sheet.sheet_uid).or_default();
+        if current.interval_seconds != interval_seconds {
+            current.interval_seconds = interval_seconds;
+            current.deadline = None;
+        }
+        let deadline = *current
+            .deadline
+            .get_or_insert(now + Duration::from_secs(interval_seconds));
+        if now >= deadline && !has_pending {
+            current.deadline = Some(now + Duration::from_secs(interval_seconds));
+            refresh.push(sheet.sheet_uid);
+        } else {
+            let wait = if has_pending {
+                Duration::from_secs(1)
+            } else {
+                deadline.saturating_duration_since(now)
+            };
+            next_wake = Some(next_wake.map_or(wait, |next| next.min(wait)));
+        }
+    }
+    drop(schedule);
 
-    if refresh {
-        match godel::refresh_latest_cache() {
+    for sheet_uid in refresh {
+        match godel::refresh_latest_cache_for_sheet(sheet_uid) {
             Ok(refreshed) if refreshed > 0 => ctx.request_repaint(),
             Ok(_) => {}
             Err(error) => log::error!("Godel latest values could not be refreshed: {error:?}"),
         }
-    } else if let Some(wait) = wait {
+    }
+    if let Some(wait) = next_wake {
         ctx.request_repaint_after(wait);
     }
 }
@@ -440,6 +470,7 @@ fn publish_error(request: &GodelRequest, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn latest_request_uses_end_now() {
@@ -450,6 +481,7 @@ mod tests {
             stop: None,
             frequency: None,
             credential_source: CredentialSource::Auto,
+            sheet_uid: None,
         };
         let body = request_body(&request);
         assert_eq!(body["end"], "now");
@@ -465,10 +497,34 @@ mod tests {
             stop: Some("2025-02-01".to_string()),
             frequency: Some("1D".to_string()),
             credential_source: CredentialSource::File,
+            sheet_uid: None,
         };
         let body = request_body(&request);
         assert_eq!(body["from"], "2025-01-01");
         assert_eq!(body["stop"], "2025-02-01");
         assert_eq!(body["freq"], "1D");
+    }
+
+    #[test]
+    fn refresh_settings_are_scoped_to_their_sheet() {
+        let mut workbook = gridcraft_engine::model::Workbook::default();
+        workbook
+            .sheets
+            .push(Arc::new(gridcraft_engine::model::Sheet::new("Second")));
+        workbook.names.push(gridcraft_engine::model::DefinedName {
+            name: REFRESH_INTERVAL_NAME.to_string(),
+            scope: Some(1),
+            formula: "30".to_string(),
+            comment: String::new(),
+            hidden: true,
+        });
+
+        let refresh_sheets = refresh_sheets(&workbook);
+        assert_eq!(refresh_sheets.len(), 2);
+        assert_eq!(
+            refresh_sheets[0].interval_seconds,
+            DEFAULT_REFRESH_INTERVAL_SECONDS
+        );
+        assert_eq!(refresh_sheets[1].interval_seconds, 30);
     }
 }

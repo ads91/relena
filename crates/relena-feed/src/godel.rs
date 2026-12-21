@@ -36,6 +36,7 @@ pub struct GodelRequest {
     pub stop: Option<String>,
     pub frequency: Option<String>,
     pub credential_source: CredentialSource,
+    pub sheet_uid: Option<u64>,
 }
 
 #[derive(Default)]
@@ -78,24 +79,45 @@ pub fn clear_cache() -> Result<(), CellError> {
     Ok(())
 }
 
-pub fn has_cached_latest() -> Result<bool, CellError> {
+pub fn clear_cache_for_sheet(sheet_uid: u64) -> Result<(), CellError> {
+    let mut store = store().write().map_err(|_| CellError::Calc)?;
+    store
+        .values
+        .retain(|request, _| request.sheet_uid != Some(sheet_uid));
+    store.updated = true;
+    Ok(())
+}
+
+pub fn has_cached_latest_for_sheet(sheet_uid: u64) -> Result<bool, CellError> {
     store()
         .read()
-        .map(|store| store.values.keys().any(|request| request.from.is_none()))
+        .map(|store| {
+            store
+                .values
+                .keys()
+                .any(|request| request.sheet_uid == Some(sheet_uid) && request.from.is_none())
+        })
         .map_err(|_| CellError::Calc)
 }
 
-pub fn has_pending_latest() -> Result<bool, CellError> {
+pub fn has_pending_latest_for_sheet(sheet_uid: u64) -> Result<bool, CellError> {
     store()
         .read()
-        .map(|store| store.pending.iter().any(|request| request.from.is_none()))
+        .map(|store| {
+            store
+                .pending
+                .iter()
+                .any(|request| request.sheet_uid == Some(sheet_uid) && request.from.is_none())
+        })
         .map_err(|_| CellError::Calc)
 }
 
-pub fn refresh_latest_cache() -> Result<usize, CellError> {
+pub fn refresh_latest_cache_for_sheet(sheet_uid: u64) -> Result<usize, CellError> {
     let mut store = store().write().map_err(|_| CellError::Calc)?;
     let previous_len = store.values.len();
-    store.values.retain(|request, _| request.from.is_some());
+    store
+        .values
+        .retain(|request, _| request.sheet_uid != Some(sheet_uid) || request.from.is_some());
     let refreshed = previous_len - store.values.len();
     store.updated |= refreshed > 0;
     Ok(refreshed)
@@ -164,6 +186,7 @@ fn request_from_args(
                         stop: Some(stop),
                         frequency: Some("1D".to_string()),
                         credential_source: source,
+                        sheet_uid: ctx.sheet_uid(),
                     });
                 }
                 Err(_) => (Some(from), Some(stop), Some(text_arg(args, 4)?), 5),
@@ -191,6 +214,7 @@ fn request_from_args(
         stop,
         frequency,
         credential_source,
+        sheet_uid: ctx.sheet_uid(),
     })
 }
 
@@ -332,11 +356,15 @@ mod tests {
         }
     }
 
-    struct TestCtx;
+    struct TestCtx(Option<u64>);
 
     impl Ctx for TestCtx {
         fn date_system(&self) -> DateSystem {
             DateSystem::D1904
+        }
+
+        fn sheet_uid(&self) -> Option<u64> {
+            self.0
         }
 
         fn now_serial(&self) -> f64 {
@@ -349,8 +377,12 @@ mod tests {
     }
 
     fn evaluate_formula(name: &str, values: &[Value]) -> Value {
+        evaluate_formula_on_sheet(name, values, None)
+    }
+
+    fn evaluate_formula_on_sheet(name: &str, values: &[Value], sheet_uid: Option<u64>) -> Value {
         let args = values.iter().cloned().map(Arg::val).collect::<Vec<_>>();
-        let mut ctx = TestCtx;
+        let mut ctx = TestCtx(sheet_uid);
         let spec = specs()
             .into_iter()
             .find(|spec| spec.name == name)
@@ -374,6 +406,39 @@ mod tests {
         assert_eq!(requests[0].credential_source, CredentialSource::File);
         assert!(publish(&requests[0], Value::Number(12.5)).is_ok());
         assert_eq!(evaluate_formula("GDP", &args), Value::Number(12.5));
+    }
+
+    #[test]
+    fn gdp_cache_is_independent_per_sheet() {
+        let _guard = test_lock();
+        assert!(clear_cache().is_ok());
+        let args = [Value::from("AAPL:US"), Value::from("PRICE")];
+        assert_eq!(
+            evaluate_formula_on_sheet("GDP", &args, Some(11)),
+            Value::Error(CellError::NA)
+        );
+        assert_eq!(
+            evaluate_formula_on_sheet("GDP", &args, Some(22)),
+            Value::Error(CellError::NA)
+        );
+        let requests = take_requests().unwrap_or_default();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().any(|request| request.sheet_uid == Some(11)));
+        assert!(requests.iter().any(|request| request.sheet_uid == Some(22)));
+        let first = requests
+            .iter()
+            .find(|request| request.sheet_uid == Some(11))
+            .unwrap_or_else(|| panic!("missing first sheet request"));
+        assert!(publish(first, Value::Number(12.5)).is_ok());
+        assert_eq!(
+            evaluate_formula_on_sheet("GDP", &args, Some(11)),
+            Value::Number(12.5)
+        );
+        assert_eq!(
+            evaluate_formula_on_sheet("GDP", &args, Some(22)),
+            Value::Error(CellError::NA)
+        );
+        assert_eq!(has_pending_latest_for_sheet(22), Ok(true));
     }
 
     #[test]
@@ -444,6 +509,7 @@ mod tests {
             stop: Some("2025-01-03".to_string()),
             frequency: Some("1D".to_string()),
             credential_source: CredentialSource::Auto,
+            sheet_uid: Some(0),
         };
         let response = serde_json::json!({
             "time": [1735689600000_i64, 1735776000000_i64],
@@ -474,6 +540,7 @@ mod tests {
             stop: None,
             frequency: None,
             credential_source: CredentialSource::Auto,
+            sheet_uid: Some(0),
         };
         let history = GodelRequest {
             symbol: "HISTORY:US".to_string(),
@@ -482,23 +549,33 @@ mod tests {
             stop: Some("2025-02-01".to_string()),
             frequency: Some("1D".to_string()),
             credential_source: CredentialSource::Auto,
+            sheet_uid: Some(0),
+        };
+        let other_sheet_latest = GodelRequest {
+            sheet_uid: Some(1),
+            ..latest.clone()
         };
         assert!(publish(&latest, Value::Number(1.0)).is_ok());
         assert!(publish(&history, Value::Number(2.0)).is_ok());
+        assert!(publish(&other_sheet_latest, Value::Number(3.0)).is_ok());
         assert!(store().write().is_ok_and(|mut store| {
             store.pending.insert(latest.clone());
             true
         }));
-        assert_eq!(has_pending_latest(), Ok(true));
+        assert_eq!(has_pending_latest_for_sheet(0), Ok(true));
         assert!(store().write().is_ok_and(|mut store| {
             store.pending.remove(&latest);
             true
         }));
-        assert_eq!(has_pending_latest(), Ok(false));
-        assert_eq!(refresh_latest_cache(), Ok(1));
+        assert_eq!(has_pending_latest_for_sheet(0), Ok(false));
+        assert_eq!(refresh_latest_cache_for_sheet(0), Ok(1));
         let store = store().read();
-        assert!(store.as_ref().is_ok_and(
-            |store| !store.values.contains_key(&latest) && store.values.contains_key(&history)
-        ));
+        assert!(
+            store
+                .as_ref()
+                .is_ok_and(|store| !store.values.contains_key(&latest)
+                    && store.values.contains_key(&history)
+                    && store.values.contains_key(&other_sheet_latest))
+        );
     }
 }
