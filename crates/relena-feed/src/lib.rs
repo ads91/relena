@@ -9,7 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use gridcraft_core::{CellError, Value};
-use gridcraft_functions::{Arg, Ctx, FnSpec};
+use gridcraft_functions::{Arg, Category, Ctx, FnSpec};
+
+pub mod godel;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -717,6 +719,9 @@ pub fn relena_bdp_spec() -> FnSpec {
 
 pub fn specs() -> Vec<FnSpec> {
     vec![bdp_spec(), relena_bdp_spec()]
+        .into_iter()
+        .chain(godel::specs())
+        .collect()
 }
 
 #[cfg(test)]

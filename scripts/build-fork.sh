@@ -11,6 +11,13 @@ fi
 
 cp "${repo_root}/crates/relena-feed/src/lib.rs" \
   "${vendor_dir}/crates/functions/src/relena.rs"
+mkdir -p "${vendor_dir}/crates/functions/src/relena"
+cp "${repo_root}/crates/relena-feed/src/godel.rs" \
+  "${vendor_dir}/crates/functions/src/relena/godel.rs"
+cp "${repo_root}/apps/gridcraft/src/godel.rs" \
+  "${vendor_dir}/apps/gridcraft/src/godel.rs"
+cp "${repo_root}/apps/gridcraft/src/godel_ribbon.rs" \
+  "${vendor_dir}/crates/ui-egui/src/ribbon/relena_godel.rs"
 
 export VENDOR_DIR="${vendor_dir}"
 python3 - <<'PY'
@@ -38,7 +45,7 @@ lib.write_text(text)
 relena = root / "crates/functions/src/relena.rs"
 text = relena.read_text()
 text = text.replace(
-    "use gridcraft_functions::{Arg, Ctx, FnSpec};",
+    "use gridcraft_functions::{Arg, Category, Ctx, FnSpec};",
     "use crate::{Arg, Ctx, FnSpec, Category};",
 )
 text = text.replace("gridcraft_functions::Category::AddIn", "Category::AddIn")
@@ -46,18 +53,71 @@ if "use gridcraft_functions::" in text or "gridcraft_functions::Category" in tex
     raise SystemExit("Could not adapt Relena imports to GridCraft's in-crate API")
 relena.write_text(text)
 
+functions_lib = root / "crates/functions/src/lib.rs"
+text = functions_lib.read_text()
+sheet_uid_method = "    fn sheet_uid(&self) -> Option<u64> { None }\n"
+if sheet_uid_method not in text:
+    anchor = "    fn date_system(&self) -> DateSystem;\n"
+    if anchor not in text:
+        raise SystemExit("Could not locate formula context identity insertion point")
+    text = text.replace(
+        anchor,
+        anchor + "    /// Runtime identity of the sheet evaluating this formula, when available.\n" + sheet_uid_method,
+        1,
+    )
+functions_lib.write_text(text)
+
+calc_eval = root / "crates/calc/src/eval.rs"
+text = calc_eval.read_text()
+sheet_uid_impl = """    fn sheet_uid(&self) -> Option<u64> {
+        self.ev.host.workbook().sheet(self.ev.sheet).map(|sheet| sheet.uid.get())
+    }
+"""
+if sheet_uid_impl not in text:
+    anchor = "impl Ctx for FnCtx<'_, '_> {\n"
+    if anchor not in text:
+        raise SystemExit("Could not locate formula evaluator context implementation")
+    text = text.replace(anchor, anchor + sheet_uid_impl, 1)
+calc_eval.write_text(text)
+
 app_manifest = root / "apps/gridcraft/Cargo.toml"
 text = app_manifest.read_text()
 dependency = "gridcraft-functions = { workspace = true }\n"
+anchor = "gridcraft-engine = { workspace = true }\n"
 if dependency not in text:
-    anchor = "gridcraft-engine = { workspace = true }\n"
     if anchor not in text:
         raise SystemExit("Could not locate desktop function dependency insertion point")
     text = text.replace(anchor, anchor + dependency, 1)
+if "gridcraft-core = { workspace = true }\n" not in text:
+    if dependency not in text:
+        raise SystemExit("Could not locate desktop core dependency insertion point")
+    text = text.replace(dependency, dependency + "gridcraft-core = { workspace = true }\n", 1)
+native_anchor = "craft-automation = { workspace = true, features = [\"agents\", \"ui\"] }\n"
+native_dependencies = """reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+"""
+if "reqwest = { version = \"0.13\"" not in text:
+    if native_anchor not in text:
+        raise SystemExit("Could not locate native desktop dependency insertion point")
+    text = text.replace(native_anchor, native_anchor + native_dependencies, 1)
+platform_dependencies = {
+    "[target.'cfg(target_os = \"macos\")'.dependencies]\n": 'keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }\n',
+    "[target.'cfg(target_os = \"windows\")'.dependencies]\n": 'keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }\n',
+    "[target.'cfg(target_os = \"linux\")'.dependencies]\n": 'keyring = { version = "3.6.3", default-features = false, features = ["linux-native-sync-persistent", "crypto-rust"] }\n',
+}
+for section, dependency in platform_dependencies.items():
+    if dependency.strip() not in text:
+        if section not in text:
+            raise SystemExit(f"Could not locate platform dependency section: {section.strip()}")
+        text = text.replace(section, section + dependency, 1)
 app_manifest.write_text(text)
 
 app_main = root / "apps/gridcraft/src/main.rs"
 text = app_main.read_text()
+if "mod godel;" not in text:
+    anchor = "mod build_flavor;\n"
+    if anchor not in text:
+        raise SystemExit("Could not locate desktop module insertion point")
+    text = text.replace(anchor, anchor + "mod godel;\n", 1)
 anchor = """        self.app.with_agent_input(|app| {
             app.logic(ctx);
             windows.logic(app, ctx);
@@ -134,11 +194,105 @@ body_end = text.find("    }\n    /// Forwards raw input", body_start)
 if body_end < 0:
     raise SystemExit("Could not locate end of GridCraft app logic method")
 body = text[body_start:body_end]
-if "// Relena feed polling." in body:
-    text = text[:body_start] + integration[len(anchor):] + text[body_end:]
+if "// Relena feed polling." not in body:
+    body = integration[len(anchor):]
+update_block = """        let mut relena_updated = false;
+        match gridcraft_functions::relena::take_update_flag() {
+            Ok(updated) => relena_updated |= updated,
+            Err(error) => log::error!("Relena update status failed: {error}"),
+        }
+        match godel::take_update_flag() {
+            Ok(updated) => relena_updated |= updated,
+            Err(error) => log::error!("{error}"),
+        }
+        if relena_updated {
+            if let Err(error) = self.app.session.execute("formulas.calculateNow", json!({})) {
+                log::error!("Relena update recalculation failed: {error}");
+            }
+            ctx.request_repaint();
+        }
+"""
+if "let mut relena_updated = false;" in body:
+    update_start = body.find("        let mut relena_updated = false;")
+    logic_start = body.find("        godel::logic(ctx);", update_start)
+    if logic_start >= 0:
+        body = body[:update_start] + update_block + "        godel::logic(ctx);\n" + body[logic_start + len("        godel::logic(ctx);\n"):]
+    else:
+        body = body[:update_start] + update_block + "        godel::logic(ctx);\n"
 else:
-    text = text[:body_start] + integration[len(anchor):] + body + text[body_end:]
+    old_update_start = integration.find("        match gridcraft_functions::relena::take_update_flag() {")
+    if old_update_start < 0:
+        raise SystemExit("Could not locate Relena update handling in overlay")
+    old_update = integration[old_update_start:]
+    if old_update not in body:
+        raise SystemExit("Could not locate original Relena update handling in app")
+    body = body.replace(old_update, update_block, 1)
+    body += "        godel::logic(ctx);\n"
+logic_call = """        let refresh_sheets = self
+            .app
+            .session
+            .active()
+            .map(|doc| godel::refresh_sheets(&doc.wb))
+            .unwrap_or_default();
+        godel::logic(ctx, &refresh_sheets);
+"""
+body = body.replace("        godel::logic(ctx);\n", "")
+body = body.replace(logic_call, "")
+update_start = body.find("        let mut relena_updated = false;")
+if update_start < 0:
+    raise SystemExit("Could not locate combined Relena update handling")
+body = body[:update_start] + logic_call + body[update_start:]
+text = text[:body_start] + body + text[body_end:]
+ui_anchor = """        gridcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        let windows = &mut self.windows;
+"""
+ui_replacement = """        gridcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        godel::ui(ui);
+        let windows = &mut self.windows;
+"""
+if "godel::ui(ui.ctx());" in text:
+    text = text.replace("godel::ui(ui.ctx());", "godel::ui(ui);", 1)
+elif "godel::ui(ui);" not in text:
+    if ui_anchor not in text:
+        raise SystemExit("Could not locate desktop UI integration point")
+    text = text.replace(ui_anchor, ui_replacement, 1)
 app_main.write_text(text)
+
+ribbon = root / "crates/ui-egui/src/ribbon.rs"
+text = ribbon.read_text()
+if "mod relena_godel;" not in text:
+    anchor = "mod review;\n"
+    if anchor not in text:
+        raise SystemExit("Could not locate ribbon module insertion point")
+    text = text.replace(anchor, anchor + "mod relena_godel;\n", 1)
+if "use relena_godel::controls as godel_controls;" not in text:
+    anchor = "use review::review;\n"
+    if anchor not in text:
+        raise SystemExit("Could not locate ribbon import insertion point")
+    text = text.replace(anchor, anchor + "use relena_godel::controls as godel_controls;\n", 1)
+tabs_anchor = 'pub const TABS: &[&str] = &['
+tabs_start = text.find(tabs_anchor)
+if tabs_start < 0:
+    raise SystemExit("Could not locate ribbon tab list")
+tabs_end = text.find("];", tabs_start)
+if tabs_end < 0:
+    raise SystemExit("Could not locate end of ribbon tab list")
+tabs = text[tabs_start:tabs_end]
+if '"Godel"' not in tabs:
+    if '"Automate"' not in tabs:
+        raise SystemExit("Could not locate final ribbon tab insertion point")
+    text = text[:tabs_end].replace('"Automate"', '"Automate", "Godel"', 1) + text[tabs_end:]
+old_godel_match = '                            "Godel" => godel_controls(ui),\n'
+new_godel_match = '                            "Godel" => godel_controls(app, ui),\n'
+if new_godel_match not in text:
+    if old_godel_match in text:
+        text = text.replace(old_godel_match, new_godel_match, 1)
+    else:
+        match_anchor = '                            "Automate" => automate(app, ui),\n'
+        if match_anchor not in text:
+            raise SystemExit("Could not locate ribbon tab handler insertion point")
+        text = text.replace(match_anchor, match_anchor + new_godel_match, 1)
+ribbon.write_text(text)
 PY
 
 cd "${vendor_dir}"
