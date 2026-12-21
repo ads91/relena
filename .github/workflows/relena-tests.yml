@@ -1,0 +1,26 @@
+name: Relena test suite
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Relena overlay tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GRIDCRAFT_REF: v0.20.0-nightly.20261215.49456736392.1.g0a7149122223
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Apply overlay and run Relena tests
+        run: ./scripts/build-fork.sh
+        shell: bash

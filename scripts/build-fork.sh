@@ -2,11 +2,13 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-vendor_dir="${repo_root}/vendor/gridcraft"
+vendor_dir="${GRIDCRAFT_DIR:-${repo_root}/vendor/gridcraft}"
+gridcraft_ref="${GRIDCRAFT_REF:-main}"
 
 if [[ ! -d "${vendor_dir}/.git" ]]; then
   mkdir -p "$(dirname "${vendor_dir}")"
-  git clone --depth 1 https://github.com/storytold/gridcraft.git "${vendor_dir}"
+  git clone --depth 1 --branch "${gridcraft_ref}" \
+    https://github.com/storytold/gridcraft.git "${vendor_dir}"
 fi
 
 cp "${repo_root}/crates/relena-feed/src/lib.rs" \
@@ -23,8 +25,32 @@ export VENDOR_DIR="${vendor_dir}"
 python3 - <<'PY'
 from pathlib import Path
 import os
+import re
 
 root = Path(os.environ["VENDOR_DIR"])
+release_version = os.environ.get("GRIDCRAFT_VERSION")
+if release_version:
+    if not re.fullmatch(r"\d{2}\.(?:[1-9]|1[0-2])\.(?:0|[1-9]\d*)", release_version):
+        raise SystemExit("GRIDCRAFT_VERSION must be a SemVer-compatible YY.M.N version")
+    manifest = root / "Cargo.toml"
+    text = manifest.read_text()
+    start = text.find("[workspace.package]")
+    end = text.find("\n[", start + 1)
+    if start < 0:
+        raise SystemExit("Could not locate GridCraft workspace package metadata")
+    if end < 0:
+        end = len(text)
+    section = text[start:end]
+    section, replacements = re.subn(
+        r'(?m)^version\s*=\s*"[^"]+"$',
+        f'version = "{release_version}"',
+        section,
+        count=1,
+    )
+    if replacements != 1:
+        raise SystemExit("Could not update GridCraft workspace version")
+    manifest.write_text(text[:start] + section + text[end:])
+
 lib = root / "crates/functions/src/lib.rs"
 text = lib.read_text()
 
@@ -52,6 +78,16 @@ text = text.replace("gridcraft_functions::Category::AddIn", "Category::AddIn")
 if "use gridcraft_functions::" in text or "gridcraft_functions::Category" in text:
     raise SystemExit("Could not adapt Relena imports to GridCraft's in-crate API")
 relena.write_text(text)
+
+functions_manifest = root / "crates/functions/Cargo.toml"
+text = functions_manifest.read_text()
+serde_json_dependency = "serde_json = { workspace = true }\n"
+if serde_json_dependency not in text:
+    anchor = "regex = { workspace = true }\n"
+    if anchor not in text:
+        raise SystemExit("Could not locate GridCraft functions dependency insertion point")
+    text = text.replace(anchor, anchor + serde_json_dependency, 1)
+functions_manifest.write_text(text)
 
 functions_lib = root / "crates/functions/src/lib.rs"
 text = functions_lib.read_text()

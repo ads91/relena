@@ -1,0 +1,162 @@
+name: Desktop installers
+
+on:
+  push:
+    branches:
+      - master
+
+concurrency:
+  group: relena-desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Select CalVer version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.calver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the next monthly version
+        id: calver
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --force --tags origin
+          prefix="$(python3 - <<'PY'
+          from datetime import datetime, timezone
+
+          now = datetime.now(timezone.utc)
+          print(f"{now.year % 100:02d}.{now.month}")
+          PY
+          )"
+          current_tags="$(git tag --points-at "$GITHUB_SHA")"
+          month_tags="$(git tag --list "${prefix}.*")"
+          version="$(python3 - "$prefix" "$current_tags" "$month_tags" <<'PY'
+          import re
+          import sys
+
+          prefix, current_tag_lines, month_tag_lines = sys.argv[1:]
+          valid_version = re.compile(r"[0-9]{2}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)")
+          current_tags = current_tag_lines.splitlines()
+          for tag in current_tags:
+              if valid_version.fullmatch(tag):
+                  print(tag)
+                  break
+          else:
+              tags = month_tag_lines.splitlines()
+              numbers = [
+                  int(match.group(1))
+                  for tag in tags
+                  if (match := re.fullmatch(re.escape(prefix) + r"\.(0|[1-9][0-9]*)", tag))
+              ]
+              print(f"{prefix}.{max(numbers, default=-1) + 1}")
+          PY
+          )"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  macos:
+    name: macOS universal DMG
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      GRIDCRAFT_REF: v0.20.0-nightly.20261215.49456736392.1.g0a7149122223
+      GRIDCRAFT_BUILD_SHA: ${{ github.sha }}
+      GRIDCRAFT_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Apply Relena overlay and run focused tests
+        run: ./scripts/build-fork.sh
+        shell: bash
+      - name: Build unsigned universal DMG
+        run: ./packaging/macos/package.sh --arch universal
+        working-directory: vendor/gridcraft
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GridCraft-macOS-universal-dmg
+          path: vendor/gridcraft/dist/release/gridcraft-*-macos-universal.dmg
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64 MSI
+    needs: version
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      GRIDCRAFT_REF: v0.20.0-nightly.20261215.49456736392.1.g0a7149122223
+      GRIDCRAFT_BUILD_SHA: ${{ github.sha }}
+      GRIDCRAFT_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Install WiX
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        shell: pwsh
+      - name: Apply Relena overlay and run focused tests
+        run: ./scripts/build-fork.sh
+        shell: bash
+      - name: Build unsigned x64 MSI
+        run: ./packaging/windows/package.ps1 -Arch x64
+        working-directory: vendor/gridcraft
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GridCraft-Windows-x64-msi
+          path: vendor/gridcraft/dist/release/gridcraft-*-windows-x64.msi
+          if-no-files-found: error
+
+  publish:
+    name: Tag and publish CalVer release
+    needs:
+      - version
+      - macos
+      - windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Create CalVer tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GRIDCRAFT_VERSION: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(release-artifacts/*.dmg release-artifacts/*.msi)
+          if [[ "${#assets[@]}" -ne 2 ]]; then
+            echo "Expected exactly one DMG and one MSI in the release artifacts" >&2
+            exit 1
+          fi
+          git fetch --force --tags origin
+          if gh release view "$GRIDCRAFT_VERSION" >/dev/null 2>&1; then
+            gh release upload "$GRIDCRAFT_VERSION" "${assets[@]}" --clobber
+            echo "Updated Relena GridCraft ${GRIDCRAFT_VERSION}"
+          else
+            gh release create "$GRIDCRAFT_VERSION" "${assets[@]}" \
+              --title "Relena GridCraft ${GRIDCRAFT_VERSION}" \
+              --generate-notes \
+              --target "$GITHUB_SHA"
+            echo "Published Relena GridCraft ${GRIDCRAFT_VERSION}"
+          fi
