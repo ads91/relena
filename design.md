@@ -1,8 +1,8 @@
-# Product Requirements & Technical Design Document: `relena-gridcraft`
+# Product Requirements & Technical Design Document: Relena
 
 | Metadata | Details |
 | :--- | :--- |
-| **Project Name** | **`relena-gridcraft`** *(Excel-Compatible Finance Workbench for GridCraft)* |
+| **Project Name** | **Relena** *(Excel-Compatible Finance Workbench built on GridCraft)* |
 | **Companion Crate** | `relena-feed` (Multi-Vendor Market Data Layer) |
 | **Status** | Draft / Architecture Baseline |
 | **Target Host Engine** | `storytold/gridcraft` (Rust `edition = "2024"`, `rustc >= 1.95`) |
@@ -14,7 +14,7 @@
 
 ## 1. Executive Summary & Vision
 
-**`relena-gridcraft`** is a spreadsheet-first, open desktop and browser workbench for finance teams that currently depend on complex Excel files. It combines GridCraft's spreadsheet engine with familiar Excel operations, direct `.xlsx` compatibility, and optional live or historical market data. A heavy Excel workbook should open and continue working with its existing formulas, including Bloomberg and Refinitiv functions, rather than requiring users to rebuild it from scratch.
+**Relena** is a spreadsheet-first, open desktop and browser workbench for finance teams that currently depend on complex Excel files. It combines GridCraft's spreadsheet engine with familiar Excel operations, direct `.xlsx` compatibility, and optional live or historical market data. A heavy Excel workbook should open and continue working with its existing formulas, including Bloomberg and Refinitiv functions, rather than requiring users to rebuild it from scratch.
 
 The primary goal is to let analysts build, refresh, review, and share serious finance workbooks without requiring formula expertise in a proprietary application or a rewrite in a general-purpose programming language.
 
@@ -158,7 +158,7 @@ Provide visual actions that produce formulas or intermediate table steps:
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────┐
-│                    relena-gridcraft Application                     │
+│                         Relena Application                           │
 │                                                                     │
 │  ┌────────────────────┐       ┌──────────────────────────────────┐  │
 │  │ Workbook Grid      │       │ Formula & Data Tooling           │  │
@@ -198,7 +198,7 @@ Provide visual actions that produce formulas or intermediate table steps:
    - Defines provider IDs, subscription keys, cache state, transport traits, formulas, and built-in fixtures.
 2. **`relena-adapters` (Optional Sidecars):**
    - Bridges Bloomberg, LSEG, and internal WebSocket APIs to the browser/native host without proprietary SDK coupling.
-3. **`relena-gridcraft` (GridCraft Distribution):**
+3. **Relena application (built on GridCraft):**
    - Wires formula registration and workbook tooling into the host engine.
    - Owns `.xlsx` interoperability, formula tooling, and product-specific UI.
 
@@ -239,7 +239,7 @@ external data dependencies
 ## 6. Crate Layout
 
 ```text
-relena-gridcraft/
+relena/
 ├── apps/
 │   ├── gridcraft-desktop/
 │   └── gridcraft-web/

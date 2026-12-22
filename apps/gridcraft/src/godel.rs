@@ -8,7 +8,7 @@ use gridcraft_core::{CellError, Value};
 use gridcraft_functions::relena::godel::{self, CredentialSource, GodelRequest};
 use serde_json::{Value as JsonValue, json};
 
-const KEYCHAIN_SERVICE: &str = "relena-gridcraft";
+const KEYCHAIN_SERVICE: &str = "relena";
 const KEYCHAIN_ACCOUNT: &str = "godel-terminal-api-key";
 const API_URL: &str = "https://api.godelterminal.com/v1-beta/panels";
 pub const REFRESH_INTERVAL_NAME: &str = "_relena_godel_refresh_seconds";
