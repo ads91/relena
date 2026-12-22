@@ -83,7 +83,7 @@ jobs:
         shell: bash
       - uses: actions/upload-artifact@v4
         with:
-          name: GridCraft-macOS-universal-dmg
+          name: Relena-macOS-universal-dmg
           path: vendor/gridcraft/dist/release/gridcraft-*-macos-universal.dmg
           if-no-files-found: error
 
@@ -115,7 +115,7 @@ jobs:
         shell: pwsh
       - uses: actions/upload-artifact@v4
         with:
-          name: GridCraft-Windows-x64-msi
+          name: Relena-Windows-x64-msi
           path: vendor/gridcraft/dist/release/gridcraft-*-windows-x64.msi
           if-no-files-found: error
 
@@ -152,11 +152,11 @@ jobs:
           git fetch --force --tags origin
           if gh release view "$GRIDCRAFT_VERSION" >/dev/null 2>&1; then
             gh release upload "$GRIDCRAFT_VERSION" "${assets[@]}" --clobber
-            echo "Updated Relena GridCraft ${GRIDCRAFT_VERSION}"
+            echo "Updated Relena ${GRIDCRAFT_VERSION}"
           else
             gh release create "$GRIDCRAFT_VERSION" "${assets[@]}" \
-              --title "Relena GridCraft ${GRIDCRAFT_VERSION}" \
+              --title "Relena ${GRIDCRAFT_VERSION}" \
               --generate-notes \
               --target "$GITHUB_SHA"
-            echo "Published Relena GridCraft ${GRIDCRAFT_VERSION}"
+            echo "Published Relena ${GRIDCRAFT_VERSION}"
           fi

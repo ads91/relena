@@ -1,19 +1,19 @@
 <div align="center">
-  <img src="assets/relena-peacecraft.jpeg" alt="Relena GridCraft" width="100%" />
+  <img src="assets/relena-peacecraft.jpeg" alt="Relena" width="100%" />
 </div>
 
-# Relena GridCraft
+# Relena
 
 **A finance-focused market-data overlay for [GridCraft](https://github.com/storytold/gridcraft).**
 
-[![Relena tests](https://github.com/ads91/relena-gridcraft/actions/workflows/relena-tests.yml/badge.svg?branch=master)](https://github.com/ads91/relena-gridcraft/actions/workflows/relena-tests.yml)
+[![Relena tests](https://github.com/ads91/relena/actions/workflows/relena-tests.yml/badge.svg?branch=master)](https://github.com/ads91/relena/actions/workflows/relena-tests.yml)
 [![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Desktop targets](https://img.shields.io/badge/Targets-macOS%20universal%20%7C%20Windows%20x64-blue)](https://github.com/ads91/relena-gridcraft/releases)
+[![Desktop targets](https://img.shields.io/badge/Targets-macOS%20universal%20%7C%20Windows%20x64-blue)](https://github.com/ads91/relena/releases)
 
-Relena GridCraft applies provider functions and desktop controls to the upstream GridCraft
-spreadsheet app. The goal is to make finance workbooks more useful outside Excel while preserving
-familiar spreadsheet workflows. Provider support is being developed incrementally; it does not yet
-cover every function or service offered by commercial add-ins.
+Relena adds provider functions and desktop controls to the upstream GridCraft spreadsheet app. The
+goal is to make finance workbooks more useful outside Excel while preserving familiar spreadsheet
+workflows. Provider support is being developed incrementally; it does not yet cover every function
+or service offered by commercial add-ins.
 
 ## Market-data functions
 
@@ -74,7 +74,7 @@ when tests fail.
 Each push to `master` builds a macOS universal DMG and a Windows x64 MSI. A GitHub Release is
 created only after both builds succeed. Release tags use SemVer-compatible CalVer `YY.M.N`, with
 the micro number starting at `0` each month (for example, `26.12.0`, then `26.12.1`). See
-[GitHub Releases](https://github.com/ads91/relena-gridcraft/releases).
+[GitHub Releases](https://github.com/ads91/relena/releases).
 
 The installers are not developer-signed: macOS uses ad-hoc signing without notarization, and the
 Windows MSI is unsigned. Gatekeeper or SmartScreen may therefore show security warnings. The
