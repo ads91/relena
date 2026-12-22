@@ -1,9 +1,6 @@
 name: Relena test suite
 
 on:
-  push:
-    branches:
-      - "**"
   pull_request:
     branches:
       - master

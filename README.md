@@ -78,5 +78,4 @@ the micro number starting at `0` each month (for example, `26.12.0`, then `26.12
 
 The installers are not developer-signed: macOS uses ad-hoc signing without notarization, and the
 Windows MSI is unsigned. Gatekeeper or SmartScreen may therefore show security warnings. The
-repository currently defaults to `main`; change the default branch in GitHub settings if new PRs
-should target `master` by default.
+repository's default branch is `master`, which is also the release branch.
